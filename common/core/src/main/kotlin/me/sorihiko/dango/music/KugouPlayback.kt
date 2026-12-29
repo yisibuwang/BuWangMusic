@@ -6,7 +6,7 @@ import java.math.BigInteger
 import java.security.MessageDigest
 import java.net.SocketTimeoutException
 
-/** 普通版先沿用网页登录；目录信息不匹配时退回 hash，再尝试普通版 MP3 接口。 */
+/** 普通版账号取播放地址：要高于 128k 时先问 App 接口，再问网页接口，最后向 App 要 128k；带专辑信息问不到时只按 hash 再问一次。 */
 internal class KugouPlayback @JvmOverloads constructor(
     private val web: (NeteaseTrack, NativeAccount, Boolean) -> JsonObject = { t, a, metadata -> KugouWeb.songInfo(t, a, metadata) },
     private val app: (NeteaseTrack, NativeAccount, String, Boolean) -> JsonObject = ::request,
@@ -27,17 +27,25 @@ internal class KugouPlayback @JvmOverloads constructor(
             }
             return null
         }
+        val qualities = PlaybackQuality.wanted.kugouQualities
+        // 要高于 128k 时先问 App 接口（网页接口一般只给 128k）；不接受的话照旧退回网页，再要低档
+        fun appTry(list: List<String>): NeteaseApi.SongUrl? {
+            appLoop@ for (quality in list) for (metadata in variants) {
+                val root = try { app(track, account, quality, metadata) } catch (_: SocketTimeoutException) { break@appLoop }
+                checked(root, "app-$quality")
+                candidate(root)?.let { return it }
+            }
+            return null
+        }
+        val high = qualities.filter { it != "128" }
+        appTry(high)?.let { return it }
         for (metadata in variants) {
             val root = try { web(track, account, metadata) } catch (_: SocketTimeoutException) { break }
             checked(root, "web")
             candidate(root)?.let { return it }
         }
         // 网页会话不一定被 App 接口接受；拒绝时保留网页的可用结果，不把整个账号误判成失效。
-        appLoop@ for (quality in listOf("320", "128")) for (metadata in variants) {
-            val root = try { app(track, account, quality, metadata) } catch (_: SocketTimeoutException) { break@appLoop }
-            checked(root, "mp3-$quality")
-            candidate(root)?.let { return it }
-        }
+        appTry(qualities - high)?.let { return it }
         return trial
     }
 

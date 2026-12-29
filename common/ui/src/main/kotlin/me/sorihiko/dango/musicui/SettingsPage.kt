@@ -1,8 +1,8 @@
 package me.sorihiko.dango.musicui
 
 import me.sorihiko.dango.DangoClient
-import me.sorihiko.dango.gfx.Texture
 import me.sorihiko.dango.DangoMusic
+import me.sorihiko.dango.gfx.Texture
 import me.sorihiko.dango.i18n.I18n
 import me.sorihiko.dango.module.Module
 import me.sorihiko.dango.module.impls.music.DynamicIslandModule
@@ -26,14 +26,13 @@ import me.sorihiko.dango.update.UpdateChecker
 import me.sorihiko.dango.utils.Color
 
 import javax.imageio.ImageIO
-
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * 设置页（侧栏齿轮）：两个标签 Lyrics / Music & HUD，每个标签是若干分组卡片，两列瀑布流排开。
- * 直接读写各模块的 @ModuleValue，改了立刻生效，ConfigManager 会自动存盘。
+ * 设置页（顶栏齿轮）：左边一列分类（通用、播放、歌词、3D 歌词……），右边只显示选中那一类的分组卡片，
+ * 从上往下排成一列。直接读写各模块的 @ModuleValue，改了立刻生效，ConfigManager 会自动存盘。
  */
 internal class SettingsPage(private val screen: MusicScreen, private val module: NeteaseMusicModule) {
     private val ui = screen.ui
@@ -44,28 +43,35 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
     private class Row(
         val label: String, val desc: String, val value: Any, val ctl: Ctl,
         val dep: BooleanValue?, val fmt: (Any) -> String, val scale: Float = 1f, val key: String = "",
-        /** true = 依赖的开关打开时变暗（比如跟随世界时间时，手动选主题这一行） */
-        val dimWhenOn: Boolean = false,
     )
 
     /** owner：所属模块（模块关掉时整组变暗）；toggle：组标题右边显示模块总开关 */
     private class Group(val title: String, val sub: String, val owner: Module, val toggle: Boolean, val rows: List<Row>)
 
+    /** 分类栏里的一项，右边只显示它的分组；master：总开关（分类栏里名字右边显示开 / 关小圆点）；isAbout：单独画「关于」页 */
+    private class Section(
+        val title: String,
+        val sub: String,
+        val groups: List<Group>,
+        val master: BooleanValue? = null,
+        val isAbout: Boolean = false,
+    )
+
     /** 用 ◀ ▶ 切换的选项：设置名 → 每个值的显示名（从最小值开始） */
     private val choiceLabels = mapOf(
-        "lyricColors" to listOf("Custom color", "Cover color", "Cover gradient", "Rainbow"),
         "theme" to listOf("Clear", "Dark", "Light"),
         "themeSource" to listOf("World time", "System time"),
+        "lyricColors" to listOf("Custom color", "Cover color", "Cover gradient", "Rainbow"),
+        "cockpitSide" to listOf("Left", "Right"),
+        "cockpitColors" to listOf("Cover color", "Custom color", "Cover gradient", "Rainbow", "Aurora"),
         "audioOutput" to listOf("Auto", "Java Sound", "Game audio (OpenAL)"),
+        "audioQuality" to listOf("Standard quality", "High quality", "Lossless quality"),
     )
 
     /** 显示成百分比的选项 */
-    private val percentKeys = setOf("volume", "glowRadius", "posX", "posY")
+    private val percentKeys = setOf("volume", "envStrength", "glowRadius", "posX", "posY", "cockpitTint")
 
-    private val tabs: List<List<Group>> by lazy { buildSettings() }
-
-    /** 第三个标签是「关于」，内容不是设置行，单独画 */
-    private val aboutTab = 2
+    private val sections: List<Section> by lazy { buildSettings() }
 
     /** 本帧画了设置列表的区域（滚轮用），没画就是空的 */
     var area = LayoutBounds()
@@ -111,8 +117,12 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
 
     private var copiedAt = 0L
 
-    // 标签切换：红色选中块的位置（会被拉长一点，像液体）、内容过渡的进度、从哪个标签切过来、旧标签的滚动位置
-    private val tabPill = Spring(300f, 23f, ScreenState.settingsTab.toFloat())
+    // 左边的分类栏：选中块是一块"果冻"玻璃（会被拉长一点，像液体），分类多、窗口矮时可以滚
+    private val railPill = JellyPill()
+    private var railRect = LayoutBounds()
+    private var railTarget = 0f
+    private var railPos = 0f
+    // 切分类：内容过渡的进度、从哪个分类切过来、旧分类的滚动位置
     private val tabFade = Spring(210f, 24f, 1f)
     private var tabFrom = -1
     private var tabFromPos = 0f
@@ -147,7 +157,12 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
     }
 
     fun scroll(wheel: Int) {
-        target = (target + (if (wheel > 0) -60f else 60f) * (if (DangoClient.platform.ctrlDown) 4f else 1f)).coerceIn(0f, maxScroll)
+        // 鼠标在分类栏上：滚的是分类栏
+        if (railRect.contains(ui.mx, ui.my)) {
+            railTarget += if (wheel > 0) -90f else 90f
+            return
+        }
+        target =(target + (if (wheel > 0) -60f else 60f) * (if (DangoClient.platform.ctrlDown) 4f else 1f)).coerceIn(0f, maxScroll)
     }
 
     fun stopDrag() {
@@ -213,15 +228,23 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
 
     private fun percent(v: Any): String = "${((v as FloatValue).value * 100f).roundToInt()}%"
 
-    private fun buildSettings(): List<List<Group>> {
+    private fun buildSettings(): List<Section> {
         val mm = DangoMusic.instance.moduleManager
 
         /** 一个模块的设置；take(...) 按名字取出若干行，剩下的最后放进 "Other" */
-        class Src(val m: Module, val deps: Map<String, String> = emptyMap(), val fmts: Map<String, (Any) -> String> = emptyMap(), val onDeps: Set<String> = emptySet()) {
+        class Src(val m: Module, val deps: Map<String, String> = emptyMap(), val fmts: Map<String, (Any) -> String> = emptyMap()) {
             val all = fieldsOf(m)
             val left = LinkedHashMap(all)
             fun take(names: List<String>? = null): List<Row> = (names ?: left.keys.toList()).mapNotNull { k ->
                 val (ann, v) = left.remove(k) ?: return@mapNotNull null
+                row(k, ann, v)
+            }
+            /** 同一个设置在另一个分类里再放一行（已经被 take 取走的也行）；[dep] 覆盖原来的依赖 */
+            fun share(k: String, dep: String?): Row? {
+                val (ann, v) = all[k] ?: return null
+                return row(k, ann, v, dep)
+            }
+            fun row(k: String, ann: ModuleValue, v: Any, depKey: String? = deps[k]): Row? {
                 val ctl = when {
                     k == "language" -> Ctl.LANGUAGE
                     k == "lyricFont" -> Ctl.FONT
@@ -230,76 +253,115 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
                     k == "openKey" || (k.startsWith("key") && v is IntValue) -> Ctl.KEY
                     v is ColorValue -> Ctl.COLOR
                     v is IntValue || v is FloatValue -> Ctl.SLIDER
-                    else -> return@mapNotNull null
+                    else -> return null
                 }
-                val dep = deps[k]?.let { all[it]?.second as? BooleanValue }
-                val dimWhenOn = k in onDeps
+                val dep = depKey?.let { all[it]?.second as? BooleanValue }
                 // 歌词字体这一行同时管"平滑字体"开关（像素字体 = 关）
                 val value = if (ctl == Ctl.FONT) FontChoice(v as TextValue, all.getValue("smoothFont").second as BooleanValue) else v
-                Row(ann.name.ifEmpty { k }, ann.desc, value, ctl, dep, fmts[k] ?: ::fmtValue, if (k in percentKeys) 100f else 1f, k, dimWhenOn)
+                return Row(ann.name.ifEmpty { k }, ann.desc, value, ctl, dep, fmts[k] ?: ::fmtValue, if (k in percentKeys) 100f else 1f, k)
             }
         }
 
         val ly = Src(
             mm.get(LyricsModule::class.java),
             deps = mapOf(
-                "distance" to "worldMode", "facePlayer" to "worldMode", "keepAway" to "worldMode", "stayOnScreen" to "worldMode", "aboveGround" to "worldMode", "spread" to "worldMode",
-                "glowNightOnly" to "glow", "glowStrength" to "glow", "glowRadius" to "glow",
+                // 只有 3D 歌词用的：3D 歌词关掉时一起变暗（分行、翻译开关驾驶舱歌词也用，不跟着暗）
+                "lyricFont" to "worldMode", "lyricColors" to "worldMode", "textColor" to "worldMode", "rainbowSpeed" to "worldMode",
+                "glow" to "worldMode", "wiggle" to "worldMode", "textFlash" to "worldMode", "wordPop" to "worldMode",
+                "scale" to "worldMode", "distance" to "worldMode", "facePlayer" to "worldMode", "keepAway" to "worldMode", "stayOnScreen" to "worldMode", "aboveGround" to "worldMode", "spread" to "worldMode",
+                "glowNightOnly" to "glow", "customGlow" to "glow", "glowColor" to "customGlow", "glowStrength" to "glow", "glowRadius" to "glow",
                 "wiggleFps" to "wiggle", "wiggleAmount" to "wiggle",
                 "flashSize" to "textFlash",
                 "danceAuto" to "dance", "danceTap" to "dance", "danceSpin" to "dance", "danceAmount" to "dance", "danceOffset" to "dance",
+                "danceSpinSpeed" to "danceSpin",
                 "translationColor" to "translation", "translationAnimation" to "translation", "translationWiggle" to "translation",
+                "cockpitSide" to "cockpit", "cockpitColors" to "cockpit", "cockpitColor" to "cockpit", "cockpitTint" to "cockpit",
+                "cockpitGlass" to "cockpit", "cockpitInertia" to "cockpit",
             ),
             fmts = mapOf(
                 "spread" to { v: Any -> "${(v as FloatValue).value.roundToInt()}°" },
                 "glowRadius" to ::percent,
+                "cockpitTint" to ::percent,
                 "danceOffset" to { v: Any -> "${(v as IntValue).value} ms" },
+                "danceSpinSpeed" to { v: Any -> "%.2f×".format((v as FloatValue).value) },
             ),
         )
         ly.left.remove("smoothFont")   // 合进了"歌词字体"那一行
-        val lyrics = mutableListOf(
-            Group("Appearance", "Font and colors", ly.m, false, ly.take(listOf("worldMode", "scale", "lyricFont", "lyricColors", "textColor", "rainbowSpeed", "splitLines"))),
-            Group("Position", "Where the lyrics float", ly.m, false, ly.take(listOf("distance", "facePlayer", "keepAway", "stayOnScreen", "aboveGround", "spread"))),
+        // 字体、歌词颜色、翻译的样式、发光和动态效果都只管 3D 歌词（驾驶舱歌词有自己的颜色和粗体字），放在 3D 歌词下面；
+        // 分行和翻译开关两种歌词都用，翻译开关在驾驶舱歌词里再放一行
+        val world = mutableListOf(
+            Group("Position", "Where the lyrics float", ly.m, false, ly.take(listOf("worldMode", "scale", "distance", "facePlayer", "keepAway", "stayOnScreen", "aboveGround", "spread"))),
+            Group("Appearance", "Font and colors", ly.m, false, ly.take(listOf("lyricFont", "lyricColors", "textColor", "rainbowSpeed", "splitLines"))),
             Group("Translation", "Under each line", ly.m, false, ly.take(listOf("translation", "translationColor", "translationAnimation", "translationWiggle"))),
-            Group("Glow", "Deep Glow", ly.m, false, ly.take(listOf("glow", "glowNightOnly", "glowStrength", "glowRadius"))),
-            Group("Motion", "Animation", ly.m, false, ly.take(listOf("wiggle", "wiggleFps", "wiggleAmount", "textFlash", "wordPop", "flashSize"))),
-            Group("Dance", "Mobs on the beat", ly.m, false, ly.take(listOf("dance", "danceAuto", "danceTap", "danceSpin", "danceAmount", "danceOffset"))),
         )
-        // 左上角的原版风格"正在播放"和 Song card 是同一类东西，放到 Music & HUD 里
+        val effects = listOf(
+            Group("Glow", "Deep Glow", ly.m, false, ly.take(listOf("glow", "glowNightOnly", "customGlow", "glowColor", "glowStrength", "glowRadius"))),
+            Group("Motion", "Animation", ly.m, false, ly.take(listOf("wiggle", "wiggleFps", "wiggleAmount", "textFlash", "wordPop", "flashSize"))),
+        )
+        val cockpit = Group("Cockpit lyrics", "Along the side of the screen", ly.m, false,
+            ly.take(listOf("cockpit", "cockpitSide", "cockpitColors", "cockpitColor", "cockpitTint", "cockpitGlass", "cockpitInertia")) + listOfNotNull(ly.share("translation", "cockpit")))
+        val dance = Group("Dance", "Mobs on the beat", ly.m, false, ly.take(listOf("dance", "danceAuto", "danceTap", "danceSpin", "danceSpinSpeed", "danceAmount", "danceOffset")))
+        // 左上角的原版风格"正在播放"和 Song card 是同一类东西，放到"屏幕显示"里
         val nowPlaying = Group("Song info", "Top left, classic style", ly.m, false, ly.take(listOf("nowPlaying", "showCover")))
-        ly.take().let { if (it.isNotEmpty()) lyrics += Group("Other", "More", ly.m, false, it) }
+        ly.take().let { if (it.isNotEmpty()) world += Group("Other", "More", ly.m, false, it) }
+        fun lyricSwitch(k: String) = ly.all[k]?.second as? BooleanValue
 
         val player = Src(module,
             deps = mapOf(
-                "envRain" to "envAudio", "envStrength" to "envAudio", "envRays" to "envAudio",
-                // 自动日夜时，手动选主题这一行变暗（值仍会被自动改写）；时间来源在自动日夜关闭时变暗
-                "theme" to "autoTheme",
                 "themeSource" to "autoTheme",
+                "envRain" to "envAudio", "envStrength" to "envAudio", "envRays" to "envAudio",
+                "systemMediaOffset" to "systemMedia",
             ),
-            onDeps = setOf("theme"),
-            fmts = mapOf("volume" to ::percent, "envStrength" to ::percent))
+            fmts = mapOf("volume" to ::percent, "envStrength" to ::percent, "systemMediaOffset" to { v: Any -> "${(v as IntValue).value} ms" }))
         player.left.remove("shuffle")   // 随机播放用播放栏上的按钮就够了，设置页不再显示（状态照样保存）
         player.left.remove("repeatOne") // 单曲循环同样通过播放栏控制
-        player.left.remove("musicSource") // 音源通过侧栏切换。
-        for (k in listOf("windowX", "windowY", "windowW", "windowH")) player.left.remove(k) // 拖窗口边缘改，不在设置里显示
+        player.left.remove("musicSource") // 音源通过顶栏切换。
+        for (k in listOf("windowX", "windowY", "windowW", "windowH", "windowLayout")) player.left.remove(k) // 拖窗口边缘改，不在设置里显示
         if (!DangoMusic.instance.platform.hasGameAudio) player.left.remove("audioOutput") // 1.8.9 只有 Java Sound
-        val card = Src(mm.get(SongCardModule::class.java), fmts = mapOf("posX" to ::percent, "posY" to ::percent))
-        val island = Src(mm.get(DynamicIslandModule::class.java), fmts = mapOf("notifyTime" to { v: Any -> "%.1f s".format((v as FloatValue).value) }))
-        // 先取走，免得落进下面的 Hotkeys 组
+        val card = Src(mm.get(SongCardModule::class.java),
+            deps = mapOf("cardLyricsTrans" to "cardLyrics"),
+            fmts = mapOf("posX" to ::percent, "posY" to ::percent))
+        val island = Src(mm.get(DynamicIslandModule::class.java),
+            deps = mapOf("islandLyricsTrans" to "islandLyrics"),
+            fmts = mapOf("notifyTime" to { v: Any -> "%.1f s".format((v as FloatValue).value) }, "posX" to ::percent, "posY" to ::percent))
+        // 先取走，免得落进最后的 Hotkeys 组
         val updates = player.take(listOf("checkUpdates"))
-        val environment = player.take(listOf("envAudio", "envRain", "envStrength", "envRays"))
+        val language = player.take(listOf("language"))
         val appearance = player.take(listOf("theme", "autoTheme", "themeSource", "accentCover", "lyricAccent"))
-        val music = listOf(
-            Group("Appearance", "Window and panels", player.m, false, appearance),
-            Group("Player", "Playback", player.m, false, player.take(listOf("volume", "normalize", "crossSourceFallback", "fadePlayback", "audioOutput", "language"))),
-            Group("Environment audio", "Sound around you", player.m, false, environment),
-            Group("Hotkeys", "Click, then press a key · Backspace clears", player.m, false, player.take()),
-            Group("Song card", "Overlay", card.m, true, card.take()),
-            nowPlaying,
-            Group("Dynamic Island", "Overlay", island.m, true, island.take()),
-            Group("Updates", "GitHub releases", player.m, false, updates),
+        val playback = player.take(listOf("volume", "audioQuality", "normalize", "crossSourceFallback", "fadePlayback", "audioOutput"))
+        val environment = player.take(listOf("envAudio", "envRain", "envStrength", "envRays"))
+        // 别的播放器只在 Windows 10+ 读得到，其它系统不显示
+        val otherPlayers = player.take(listOf("systemMedia", "systemMediaOffset"))
+            .takeIf { me.sorihiko.dango.music.SystemMedia.supported }
+        val hotkeys = player.take()
+        return listOf(
+            Section("General", "Language and updates", listOf(
+                Group("Interface", "Language", player.m, false, language),
+                Group("Appearance", "Theme and colors", player.m, false, appearance),
+                Group("Updates", "GitHub releases", player.m, false, updates),
+            )),
+            Section("Playback", "Volume, quality and sound effects", listOfNotNull(
+                Group("Player", "Volume and quality", player.m, false, playback),
+                Group("Environment audio", "Sound around you", player.m, false, environment),
+                otherPlayers?.let { Group("Other players", "Windows media", player.m, false, it) },
+            )),
+            Section("3D lyrics", "Floating in the world", world, lyricSwitch("worldMode")),
+            Section("Lyric effects", "Glow and animation for 3D lyrics", effects),
+            Section("Cockpit lyrics", "Lyrics along the screen edge", listOf(cockpit), lyricSwitch("cockpit")),
+            Section("Dance", "Creatures bounce to the beat", listOf(dance), lyricSwitch("dance")),
+            Section("On-screen", "Song card, song info and island", listOf(
+                Group("Song card", "Overlay", card.m, true, card.take()),
+                nowPlaying,
+                Group("Dynamic Island", "Overlay", island.m, true, island.take()),
+            )),
+            Section("Hotkeys", "Control the player from the game", listOf(
+                Group("Hotkeys", "Click, then press a key · Backspace clears", player.m, false, hotkeys),
+            )),
+            Section("About", "Version and credits", emptyList(), isAbout = true),
         )
-        return listOf(lyrics, music, emptyList())
+            // 某个平台上一项都没有的分组 / 分类不显示（带模块开关的分组照样留着；关于页常驻）
+            .map { s -> Section(s.title, s.sub, s.groups.filter { it.rows.isNotEmpty() || it.toggle }, s.master, s.isAbout) }
+            .filter { it.isAbout || it.groups.isNotEmpty() }
     }
 
     // ---------------------------------------------------------------- 绘制
@@ -307,10 +369,7 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
     fun draw(page: LayoutBounds) {
         ui.headerAnim {
             ui.text(I18n.text("Settings"), page.x, page.y, 22f, Theme.TEXT_PRIMARY, Theme.FONT_DISPLAY)
-            val sub = if (ScreenState.settingsTab == aboutTab) I18n.text("Version and credits")
-            else I18n.text("Changes apply instantly and are saved automatically")
-            ui.text(sub, page.x, page.y + 30f, 11f, Theme.TEXT_SECONDARY, Theme.FONT_SEMIBOLD)
-            drawTabs(page)
+            ui.text(I18n.text("Changes apply instantly and are saved automatically"), page.x, page.y + 30f, 11f, Theme.TEXT_SECONDARY, Theme.FONT_SEMIBOLD)
         }
 
         var top = page.y + 54f
@@ -320,39 +379,45 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
             drawUpdate(LayoutBounds(page.x, top, page.width - 12f, 40f), update)
             top += 50f
         }
-        val view = LayoutBounds(page.x, top, page.width, page.bottom - top)
-        area = view
-        val tab = ScreenState.settingsTab.coerceIn(0, tabs.size - 1)
-        val contentH = if (tab == aboutTab) 0f else layoutHeight(tabs[tab], view)
+        // 左边一列分类（只到胶囊上面），右边只有选中那一类的各组设置
+        val railW = kotlin.math.min(208f, page.width * 0.26f)
+        val rail = LayoutBounds(page.x, top, railW, max(60f, page.bottom - ui.bottomInset + 6f - top))
+        val view = LayoutBounds(rail.right + 18f, top, page.right - rail.right - 18f, page.bottom - top)
+        area = LayoutBounds(page.x, top, page.width, page.bottom - top)
+        val tab = ScreenState.settingsTab.coerceIn(0, sections.size - 1)
+        val section = sections[tab]
+        val contentH = sectionHeight(section)
         maxScroll = max(0f, contentH + ui.bottomInset - view.height)
         target = target.coerceIn(0f, maxScroll)
         pos = pos.coerceIn(0f, maxScroll)
+        drawRail(rail, tab)
 
-        // 切标签：旧内容往一边滑走淡出，新内容从另一边滑进来淡入（弹簧，略带回弹）
+        // 切分类：旧内容往上 / 下滑走淡出，新内容从另一边滑进来淡入（弹簧，略带回弹）；方向跟着分类栏里的上下
         val t = tabFade.tick(1f)
         val from = tabFrom
         ui.beginClip(view)
-        if (from >= 0 && from != tab && t < 0.999f) {
+        if (from in sections.indices && from != tab && t < 0.999f) {
             val dir = if (tab > from) 1f else -1f
             val out = (1f - t * 1.6f).coerceIn(0f, 1f)
             if (out > 0.01f) {
                 // 旧内容只是画出来，点击区域不保留
                 val keep = ui.hits.size
-                ui.shifted(-dir * 36f * t.coerceIn(0f, 1f), 0f, out) { renderTab(from, view, tabFromPos, animate = false) }
+                ui.shifted(0f, -dir * 28f * t.coerceIn(0f, 1f), out) { drawSection(sections[from], view, tabFromPos, animate = false) }
                 while (ui.hits.size > keep) ui.hits.removeAt(ui.hits.size - 1)
             }
-            ui.shifted(dir * 36f * (1f - t), 0f, t.coerceIn(0f, 1f)) { renderTab(tab, view, pos, animate = false) }
+            ui.shifted(0f, dir * 28f * (1f - t), t.coerceIn(0f, 1f)) { drawSection(section, view, pos, animate = false) }
         } else {
             tabFrom = -1
-            renderTab(tab, view, pos, animate = true)
+            drawSection(section, view, pos, animate = true)
         }
         ui.endClip()
 
-        // 滚动条（只显示位置）
+        // 滚动条（只显示位置），贴着卡片右边（一列时卡片有宽度上限，不放到最右边去）
         if (maxScroll > 0f && contentH > 0f) {
-            val th = max(30f, view.height * view.height / contentH)
+            val th = kotlin.math.min(view.height, max(30f, view.height * view.height / contentH))
             val ty = view.y + (view.height - th) * (pos / maxScroll)
-            ui.ctx.drawShape(LayoutBounds(view.right - 4f, ty, 4f, th), ShapeStyle(Theme.overlay(0.30f), 2f))
+            val bx = kotlin.math.min(view.right - 4f, view.x + columnWidth(view) + 4f)
+            ui.ctx.drawShape(LayoutBounds(bx, ty, 4f, th), ShapeStyle(Theme.overlay(0.30f), 2f))
         }
         drawPicker(view)
     }
@@ -447,14 +512,14 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
         px = px.coerceIn(view.x, view.right - w - 8f)
         py = py.coerceIn(view.y, max(view.y, view.bottom - h))
         val panel = LayoutBounds(px, py, w, h)
-        ctx.drawShape(panel, ShapeStyle(Theme.PANEL, 12f, 1f, Theme.HAIRLINE))
+        Theme.drawSolidPanel(ctx, panel, 12f, Theme.PANEL, Theme.PANEL_SHADOW, Theme.HAIRLINE)
         val hits = ArrayList<Hit>()
         val x = px + 12f
         val iw = w - 24f
         var y = py + 12f
 
         // 预览 + 十六进制（点一下可以直接输入）+ 恢复默认
-        ctx.drawShape(LayoutBounds(x, y, 28f, 28f), ShapeStyle(rgb(v.value), 8f, 1f, Color(1f, 1f, 1f, 0.35f)))
+        ctx.drawShape(LayoutBounds(x, y, 28f, 28f), ShapeStyle(rgb(v.value), 8f, 1f, Theme.overlay(0.35f)))
         val hexBox = LayoutBounds(x + 36f, y + 2f, 86f, 24f)
         ui.card(hexBox, if (hexEditing) Theme.CARD_HOVER else Theme.CARD, 6f)
         if (hexEditing) ctx.drawShape(hexBox, ShapeStyle(Color(0f, 0f, 0f, 0f), 6f, 1f, RED))
@@ -525,35 +590,48 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
         ui.hits.addAll(0, hits)
     }
 
-    // 两列瀑布流：每组放进当前较矮的一列
+    // 一列：分组从上往下一个接一个排
     private val gap = 14f
     private val rowH = 40f
     private val headH = 36f
 
-    /** 每组的位置：列号、在列里的 y、高度 */
-    private fun layout(groups: List<Group>, view: LayoutBounds): List<Triple<Int, Float, Float>> {
-        val cols = if (view.width >= 560f) 2 else 1
-        val colY = FloatArray(cols)
+    /** 那一列的宽度：窗口很宽时也不拉满（名字和右边的控件隔太远不好对） */
+    private fun columnWidth(view: LayoutBounds) = kotlin.math.min(view.width - 12f, 820f)
+
+    /** 每组的位置：在列里的 y、高度 */
+    private fun layout(groups: List<Group>): List<Pair<Float, Float>> {
+        var y = 0f
         return groups.map { g ->
             val h = headH + g.rows.size * rowH + 6f
-            var c = 0
-            for (i in 1 until cols) if (colY[i] < colY[c] - 0.5f) c = i
-            val p = Triple(c, colY[c], h)
-            colY[c] += h + gap
+            val p = y to h
+            y += h + gap
             p
         }
     }
 
-    private fun renderTab(index: Int, view: LayoutBounds, scroll: Float, animate: Boolean) {
-        if (index == aboutTab) drawAbout(view) else drawTab(tabs[index], view, scroll, animate)
+    private fun layoutHeight(groups: List<Group>): Float =
+        layout(groups).lastOrNull()?.let { it.first + it.second } ?: 0f
+
+    private fun sectionHeight(s: Section): Float =
+        if (s.isAbout) ABOUT_HEIGHT else layoutHeight(s.groups)
+
+    private fun drawSection(s: Section, view: LayoutBounds, scroll: Float, animate: Boolean) {
+        if (s.isAbout) {
+            if (animate) ui.itemAnim(0) { drawAbout(view, scroll) } else drawAbout(view, scroll)
+        } else {
+            drawTab(s.groups, view, scroll, animate)
+        }
     }
 
     // ---------------------------------------------------------------- 关于
 
+    private val ABOUT_HEIGHT = 420f
+
     /** 关于页：图标、名字、版本，往下是 GitHub 和致谢仓库，全部居中 */
-    private fun drawAbout(view: LayoutBounds) {
-        val cx = view.x + view.width / 2f
-        var y = view.y + 2f
+    private fun drawAbout(view: LayoutBounds, scroll: Float) {
+        val colW = columnWidth(view)
+        val cx = view.x + colW / 2f
+        var y = view.y + 4f - scroll
 
         val size = 84f
         val box = LayoutBounds(cx - size / 2f, y, size, size)
@@ -567,29 +645,33 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
         y += 27f
 
         val version = UpdateChecker.currentVersion.ifEmpty { "dev" }
-        val target = UpdateChecker.target
-        val sub = if (target.isEmpty()) "v" + version else "v" + version + "  ·  " + target
+        val targetStr = UpdateChecker.target
+        val sub = if (targetStr.isEmpty()) "v" + version else "v" + version + "  ·  " + targetStr
         val sw = ui.width(sub, 11f)
         ui.text(sub, cx - sw / 2f, y, 11f, Theme.TEXT_SECONDARY)
         y += 26f
 
         val gh = UpdateChecker.REPO
         val gw = ui.width(gh, 11.5f, Theme.FONT_SEMIBOLD) + 52f
-        ui.pill(LayoutBounds(cx - gw / 2f, y, gw, 30f), Theme.CARD, gh) { openUrl("https://github.com/" + gh) }
+        val ghRect = LayoutBounds(cx - gw / 2f, y, gw, 30f)
+        val keepHits = ui.hits.size
+        ui.pill(ghRect, Theme.CARD, gh) { openUrl("https://github.com/" + gh) }
+        if (ui.hits.size > keepHits) {
+            val last = ui.hits.removeAt(ui.hits.size - 1)
+            ui.hits += last.first.intersect(view) to last.second
+        }
         y += 44f
 
-        val w = min(460f, view.width)
-        val bottom = drawCredits(LayoutBounds(cx - w / 2f, y, w, 0f))
+        val w = min(460f, colW)
+        val bottom = drawCredits(LayoutBounds(cx - w / 2f, y, w, 0f), view)
 
         val ly = bottom + 14f
-        if (ly + 12f <= view.bottom) {
-            val license = I18n.text("Follows upstream DangoMusic, distributed under GPL-3.0")
-            val licenseW = ui.width(license, 9.5f)
-            ui.text(license, cx - licenseW / 2f, ly, 9.5f, Theme.TEXT_TERTIARY)
-        }
+        val license = I18n.text("Follows upstream DangoMusic, distributed under GPL-3.0")
+        val licenseW = ui.width(license, 9.5f)
+        ui.text(license, cx - licenseW / 2f, ly, 9.5f, Theme.TEXT_TERTIARY)
     }
 
-    private fun drawCredits(at: LayoutBounds): Float {
+    private fun drawCredits(at: LayoutBounds, clip: LayoutBounds): Float {
         val rows = listOf(
             I18n.text("Upstream player") to ("DangoMusic" to "https://github.com/Sorihiko/DangoMusic"),
             I18n.text("Bilibili API docs") to ("bilibili-API-collect" to "https://github.com/SocialSisterYi/bilibili-API-collect"),
@@ -603,13 +685,13 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
         rows.forEachIndexed { i, (label, entry) ->
             val (title, url) = entry
             val row = LayoutBounds(box.x + 8f, box.y + 28f + i * rowH, box.width - 16f, rowH - 4f)
-            if (ui.hover(row)) ui.card(row, Theme.CARD_HOVER, 9f)
+            if (ui.hover(row) && clip.contains(ui.mx, ui.my)) ui.card(row, Theme.CARD_HOVER, 9f)
             ui.text(label, row.x + 10f, row.y + 4f, 10f, Theme.TEXT_TERTIARY)
             ui.text(title, row.x + 10f, row.y + 15f, 11.5f, Theme.TEXT_PRIMARY, Theme.FONT_SEMIBOLD)
             val arrow = "↗"
             val aw = ui.width(arrow, 11f)
             ui.text(arrow, row.right - 12f - aw, row.y + 11f, 11f, Theme.TEXT_SECONDARY)
-            ui.hits += row to { openUrl(url) }
+            ui.hits += row.intersect(clip) to { openUrl(url) }
         }
         return box.bottom
     }
@@ -650,17 +732,13 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
         }, "Dango-OpenUrl").apply { isDaemon = true }.start()
     }
 
-    private fun layoutHeight(groups: List<Group>, view: LayoutBounds): Float =
-        max(0f, (layout(groups, view).maxOfOrNull { it.second + it.third + gap } ?: 0f) - gap)
-
-    /** 画一个标签的全部分组；[animate] 时每组按进页面的时间依次升起 */
+    /** 画一个分类的全部分组；[animate] 时每组按进页面的时间依次升起 */
     private fun drawTab(groups: List<Group>, view: LayoutBounds, scroll: Float, animate: Boolean) {
-        val cols = if (view.width >= 560f) 2 else 1
-        val colW = (view.width - 12f - gap * (cols - 1)) / cols
-        val placed = layout(groups, view)
+        val colW = columnWidth(view)
+        val placed = layout(groups)
         groups.forEachIndexed { gi, g ->
-            val (c, gy, gh) = placed[gi]
-            val b = LayoutBounds(view.x + c * (colW + gap), view.y + gy - scroll, colW, gh)
+            val (gy, gh) = placed[gi]
+            val b = LayoutBounds(view.x, view.y + gy - scroll, colW, gh)
             if (b.bottom < view.y || b.y > view.bottom) return@forEachIndexed
             if (animate) ui.itemAnim(gi) { drawGroup(b, g, view, rowH, headH) } else drawGroup(b, g, view, rowH, headH)
         }
@@ -682,39 +760,70 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
         }
     }
 
-    /** 标签：Lyrics / Music & HUD / About。强调色选中块用弹簧滑过去，滑动时被拉长一点；文字颜色跟着渐变 */
-    private fun drawTabs(page: LayoutBounds) {
-        val names = listOf(I18n.text("Lyrics"), I18n.text("Music & HUD"), I18n.text("About"))
-        val tabW = 96f
-        val bar = LayoutBounds(page.right - tabW * names.size - 8f, page.y + 2f, tabW * names.size + 8f, 32f)
-        ui.card(bar, Theme.CARD, 11f)
-        val p = tabPill.tick(ScreenState.settingsTab.toFloat())
-        names.forEachIndexed { i, _ ->
-            val b = LayoutBounds(bar.x + 4f + i * tabW, bar.y + 4f, tabW, 24f)
-            if (i != ScreenState.settingsTab && ui.hover(b)) ui.card(b, Theme.CARD_HOVER, 8f)
-        }
-        val stretch = kotlin.math.min(18f, kotlin.math.abs(tabPill.v) * 6f)
-        val px = bar.x + 4f + p.coerceIn(-0.06f, names.size - 0.94f) * tabW - (if (tabPill.v > 0f) stretch else 0f)
-        ui.ctx.drawShape(LayoutBounds(px, bar.y + 4f, tabW + stretch, 24f), ShapeStyle(RED, 8f))
-        names.forEachIndexed { i, n ->
-            val b = LayoutBounds(bar.x + 4f + i * tabW, bar.y + 4f, tabW, 24f)
-            val on = (1f - kotlin.math.abs(p - i)).coerceIn(0f, 1f)
-            val w = ui.width(n, 12f, Theme.FONT_SEMIBOLD)
-            ui.text(n, b.x + (b.width - w) / 2f, b.y + 12f - 12f * 0.39f - 0.5f, 12f,
-                mixColor(Theme.TEXT_SECONDARY, Theme.TEXT_PRIMARY, on), Theme.FONT_SEMIBOLD)
-            ui.hits += b to {
-                if (ScreenState.settingsTab != i) {
-                    commitEdit()
-                    tabFrom = ScreenState.settingsTab
-                    tabFromPos = pos
-                    tabFade.x = 0f
-                    tabFade.v = 0f
-                    ScreenState.settingsTab = i
-                    resetScroll()
-                    bindingKey = null
+    /**
+     * 左边的分类栏：每一项是分类名 + 一行小字说明里面有什么；点一项右边就换成那一类。
+     * 选中块是一块"果冻"玻璃，从上一项拉伸着滑过去；有总开关的分类（3D 歌词、驾驶舱歌词、跳舞）右边一个小圆点，开着绿、关着灰
+     */
+    private fun drawRail(rail: LayoutBounds, current: Int) {
+        ui.card(rail, Theme.CARD, 18f)
+        railRect = rail
+        val inner = LayoutBounds(rail.x + 4f, rail.y + 6f, rail.width - 8f, rail.height - 12f)
+        val itemH = 46f
+        val railMax = max(0f, sections.size * itemH - inner.height)
+        railTarget = railTarget.coerceIn(0f, railMax)
+        railPos = ui.approach(railPos, railTarget, 70f).coerceIn(0f, railMax)
+
+        ui.beginClip(inner)
+        railPill.draw(ui, inner.x, inner.width)
+        var y = inner.y - railPos
+        sections.forEachIndexed { i, s ->
+            val b = LayoutBounds(inner.x, y, inner.width, itemH - 4f)
+            val active = i == current
+            if (active) {
+                railPill.aim(s.title, b)
+                // 选中的那一项被滚出去了：把它滚回看得见的地方（鼠标在分类栏上自己滚的时候不抢）
+                if (!rail.contains(ui.mx, ui.my)) {
+                    // 按滚动停下来之后它会在的位置算（现在画的位置还在追目标，按它算会一帧一帧越加越多）
+                    val ty = b.y + railPos - railTarget
+                    if (ty < inner.y) railTarget -= inner.y - ty
+                    else if (ty + b.height > inner.bottom) railTarget += ty + b.height - inner.bottom
                 }
+            } else if (ui.hover(b) && inner.contains(ui.mx, ui.my)) {
+                ui.card(b, Theme.CARD_HOVER, 12f)
             }
+            val master = s.master
+            if (master != null) {
+                val on = s.groups.first().owner.enabled && master.get()
+                ui.ctx.drawShape(LayoutBounds(b.right - 16f, b.y + 12f, 6f, 6f), ShapeStyle(if (on) Theme.GREEN else Theme.TRACK, 3f))
+            }
+            val textW = b.width - 24f - (if (master != null) 14f else 0f)
+            val titleLabel = if (s.isAbout && I18n.language == I18n.CHINESE) "关于" else I18n.text(s.title)
+            ui.text(ui.trim(titleLabel, textW, 12.5f, Theme.FONT_SEMIBOLD), b.x + 12f, b.y + 8f, 12.5f,
+                if (active) Theme.TEXT_PRIMARY else Theme.TEXT_SECONDARY, if (active) Theme.FONT_SEMIBOLD else Theme.FONT_MEDIUM)
+            ui.text(ui.trim(I18n.text(s.sub), b.width - 24f, 9.5f), b.x + 12f, b.y + 25f, 9.5f, Theme.TEXT_TERTIARY)
+            ui.hits += b.intersect(inner) to { select(i) }
+            y += itemH
         }
+        ui.endClip()
+    }
+
+    /** 换到另一个分类（右边从头开始看）；点的就是当前这一类则滚回顶部 */
+    private fun select(i: Int) {
+        commitEdit()
+        bindingKey = null
+        closePicker()
+        val cur = ScreenState.settingsTab.coerceIn(0, sections.size - 1)
+        if (i == cur) {
+            target = 0f
+            return
+        }
+        tabFrom = cur
+        tabFromPos = pos
+        tabFade.x = 0f
+        tabFade.v = 0f
+        ScreenState.settingsTab = i
+        target = 0f
+        pos = 0f
     }
 
     private fun drawGroup(b: LayoutBounds, g: Group, clip: LayoutBounds, rowH: Float, headH: Float) {
@@ -731,19 +840,27 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
         }
         var y = b.y + headH
         val moduleOff = !g.owner.enabled
+        // 依赖可以串起来（发光颜色 → 自定义发光颜色 → 发光）：上游任何一个关着都算关
+        val upstream = g.rows.filter { it.value is BooleanValue && it.dep != null }.associate { it.value to it.dep }
+        fun depOn(d: BooleanValue?): Boolean {
+            var cur = d
+            var hops = 0
+            while (cur != null && hops++ < 8) {
+                if (!cur.get()) return false
+                cur = upstream[cur]
+            }
+            return true
+        }
         for (r in g.rows) {
             ctx.drawShape(LayoutBounds(x, y, iw, 1f), ShapeStyle(Theme.SEPARATOR))
             // 依赖的开关 / 整个模块关掉时变暗：渐变过去，不是一下子变
-            val dim = moduleOff || (r.dep != null && if (r.dimWhenOn) r.dep.get() else !r.dep.get())
+            val dim = moduleOff || !depOn(r.dep)
             val target = if (dim) 0.4f else 1f
             val alpha = rowFade.getOrPut(r) { Spring(170f, 26f, target) }.tick(target).coerceIn(0.4f, 1f)
             val faded = alpha < 0.999f
-            // 变暗的行只是看得见、点不动：先把命中记下来，画完再撤掉
-            val mark = ui.hits.size
             if (faded) ctx.pushOpacity(alpha)
             drawRow(LayoutBounds(x, y, iw, rowH), r, clip)
             if (faded) ctx.popOpacity()
-            if (dim) while (ui.hits.size > mark) ui.hits.removeAt(ui.hits.size - 1)
             y += rowH
         }
     }
@@ -776,7 +893,7 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
                 val open = picker === v
                 val box = LayoutBounds(cx - 4f, cy - 13f, 96f, 26f)
                 if (open || ui.hover(box)) ui.card(box, Theme.CARD_HOVER, 7f)
-                ui.ctx.drawShape(LayoutBounds(cx, cy - 9f, 18f, 18f), ShapeStyle(rgb(v.value), 6f, 1f, Color(1f, 1f, 1f, 0.35f)))
+                ui.ctx.drawShape(LayoutBounds(cx, cy - 9f, 18f, 18f), ShapeStyle(rgb(v.value), 6f, 1f, Theme.overlay(0.35f)))
                 ui.text(v.hex(), cx + 26f, cy - 11f * 0.39f - 0.5f, 11f, if (open) Theme.TEXT_PRIMARY else Theme.TEXT_SECONDARY, Theme.FONT_SEMIBOLD)
                 if (open) pickerAnchor = b
                 val hit = box.intersect(clip)
@@ -932,7 +1049,9 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
 
     /** 重置优先于鼠标录制，避免点击重置时反而绑定成鼠标左键。 */
     fun resetKeyAt(x: Int, y: Int): Boolean {
-        val hit = keyResetButtons.firstOrNull { it.first.contains(x, y) } ?: return false
+        // 只有"重置"按钮是鼠标下面最上层的东西时才算：被胶囊、菜单盖住的不算
+        val top = ui.hits.firstOrNull { it.first.contains(x, y) } ?: return false
+        val hit = keyResetButtons.firstOrNull { it === top } ?: return false
         commitEdit()
         screen.blurTextFields()
         hit.second.invoke()

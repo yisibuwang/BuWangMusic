@@ -1,10 +1,12 @@
 package me.sorihiko.dango.music
 
+import me.sorihiko.dango.DangoLogger
 import me.sorihiko.dango.platform.ListenerEnvironment
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.ln
+import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.sin
 
@@ -49,11 +51,12 @@ object EnvironmentAudio {
             targetGain = 1f
             return
         }
-        val s = strength.coerceIn(0f, 1f)
+        // 参数里混进 NaN 会把整条混响链带成 NaN，写回时变成 0 = 一直没声（#65）：不正常的数一律不用
+        val s = if (strength.isFinite()) strength.coerceIn(0f, 1f) else 1f
         var cutoff = OPEN_CUTOFF
         var wet = 0f
         var gain = 1f
-        if (room != null) {
+        if (room != null && room.finite) {
             val enclosed = room.enclosure
             // 越封闭、混响越长，回声越明显；空旷的地方基本是干声
             wet = MAX_WET * enclosed.pow(1.5f) * (room.decaySeconds / 0.5f).coerceAtMost(1f)
@@ -75,7 +78,7 @@ object EnvironmentAudio {
             gain *= 0.85f
             targetDamping = 0.85f
         }
-        if (rain) gain *= 1f - 0.2f * env.rain
+        if (rain && env.rain.isFinite()) gain *= 1f - 0.2f * env.rain.coerceIn(0f, 1f)
         // 强度：在"原样"和"满效果"之间插（截止频率按对数插，听起来才均匀）
         targetCutoff = exp(ln(OPEN_CUTOFF) + (ln(cutoff) - ln(OPEN_CUTOFF)) * s)
         targetWet = wet * s
@@ -112,11 +115,7 @@ object EnvironmentAudio {
 
     /** 新的一首 / 拖了进度：清掉滤波器和混响里残留的声音 */
     fun reset() {
-        x1.fill(0f); x2.fill(0f); y1.fill(0f); y2.fill(0f)
-        delay.fill(0f)
-        for (side in combs) for (c in side) c.fill(0f)
-        for (side in allpasses) for (a in side) a.fill(0f)
-        for (s in combStore) s.fill(0f)
+        clearState()
         cutoff = targetCutoff
         wet = targetWet
         decay = targetDecay
@@ -129,6 +128,7 @@ object EnvironmentAudio {
 
     /** 处理一帧（交错存放的 16 位样本，[length] 是样本总数），原地修改 */
     fun process(pcm: ShortArray, length: Int, channels: Int, sampleRate: Int, frameMs: Float) {
+        if (!paramsFinite()) restoreParams()
         val k = 1f - exp(-frameMs / SMOOTH_MS)
         cutoff = exp(ln(cutoff) + (ln(targetCutoff) - ln(cutoff)) * k)
         wet += (targetWet - wet) * k
@@ -157,6 +157,7 @@ object EnvironmentAudio {
         }
         val lateDelay = (baseDelay * 1.5f).toInt()
         val out = FloatArray(2)
+        val dry = FloatArray(2)
         var i = 0
         while (i + ch - 1 < length) {
             var mono = 0f
@@ -168,26 +169,101 @@ object EnvironmentAudio {
                     y2[c] = y1[c]; y1[c] = y
                     v = y
                 }
-                pcm[i + c] = v.toInt().coerceIn(-32768, 32767).toShort()
+                dry[c] = v
                 mono += v
             }
             if (reverb) {
                 reverbSample(mono / ch, baseDelay, tapLeft, tapRight, lateDelay, out)
-                if (ch == 2) {
-                    pcm[i] = ((pcm[i] + out[0] * wet) * gain).toInt().coerceIn(-32768, 32767).toShort()
-                    pcm[i + 1] = ((pcm[i + 1] + out[1] * wet) * gain).toInt().coerceIn(-32768, 32767).toShort()
-                } else {
-                    pcm[i] = ((pcm[i] + (out[0] + out[1]) * 0.5f * wet) * gain).toInt().coerceIn(-32768, 32767).toShort()
+                // 湿声的峰值随音乐内容在原声的 2～6 倍之间摆（梳状滤波器只按平均能量归一，管不住尖峰），
+                // 固定系数要么破音、要么听不见回声：湿声单独跟着峰值走，尖峰来了快压，过去了慢慢放（#65）
+                var wl = out[0] * wet
+                var wr = out[1] * wet
+                val wetPeak = max(kotlin.math.abs(wl), kotlin.math.abs(wr))
+                wetEnv += (wetPeak - wetEnv) * (if (wetPeak > wetEnv) wetAttack else wetRelease)
+                if (wetEnv > WET_CEIL) {
+                    val comp = WET_CEIL / wetEnv
+                    wl *= comp
+                    wr *= comp
                 }
-            } else if (gain < 0.999f) {
-                for (c in 0 until ch) pcm[i + c] = (pcm[i + c] * gain).toInt().coerceIn(-32768, 32767).toShort()
+                // 回声大的时候原声让出一点余量，加起来不顶满
+                val duck = 1f - DRY_DUCK * wet
+                if (ch == 2) {
+                    pcm[i] = limit((dry[0] * duck + wl) * gain)
+                    pcm[i + 1] = limit((dry[1] * duck + wr) * gain)
+                } else {
+                    pcm[i] = limit((dry[0] * duck + (wl + wr) * 0.5f) * gain)
+                }
+            } else {
+                for (c in 0 until ch) pcm[i + c] = limit(dry[c] * gain)
             }
             i += ch
         }
+        // 这一帧算出了 NaN / 无穷：滤波器和混响里的状态已经坏了，清空（丢一下回声），下一帧接着正常放
+        if (broken) {
+            broken = false
+            clearState()
+            val now = System.currentTimeMillis()
+            if (now - brokenLoggedAt > 10_000L) {
+                brokenLoggedAt = now
+                DangoLogger.warn("Environment audio: non-finite sample, reverb state cleared")
+            }
+        }
     }
+
+    /** [limit] 遇到 NaN / 无穷时记下，这一帧处理完清空状态 */
+    private var broken = false
+    private var brokenLoggedAt = 0L
+
+    private fun paramsFinite() = cutoff.isFinite() && cutoff > 0f && wet.isFinite() && decay.isFinite() && early.isFinite() &&
+        damping.isFinite() && pan.isFinite() && gain.isFinite() &&
+        targetCutoff.isFinite() && targetCutoff > 0f && targetWet.isFinite() && targetDecay.isFinite() && targetEarly.isFinite() &&
+        targetDamping.isFinite() && targetPan.isFinite() && targetGain.isFinite()
+
+    /** 参数坏了：回到"不加效果"，等下一次 update 给新的 */
+    private fun restoreParams() {
+        targetCutoff = OPEN_CUTOFF; targetWet = 0f; targetGain = 1f
+        targetDecay = 0.5f; targetEarly = 10f; targetDamping = 0.3f; targetPan = 0f
+        cutoff = OPEN_CUTOFF; wet = 0f; gain = 1f; decay = 0.5f; early = 10f; damping = 0.3f; pan = 0f
+        coefCutoff = -1f
+        clearState()
+    }
+
+    /** 只清滤波器和混响里的声音，参数不动 */
+    private fun clearState() {
+        wetEnv = 0f
+        x1.fill(0f); x2.fill(0f); y1.fill(0f); y2.fill(0f)
+        delay.fill(0f)
+        for (side in combs) for (c in side) c.fill(0f)
+        for (side in allpasses) for (a in side) a.fill(0f)
+        for (st in combStore) st.fill(0f)
+    }
+
+    /**
+     * 写回 16 位前的软限幅（#58）：回声叠在原声上、低通滤波的过冲都可能超出满幅，
+     * 低音重的歌原声本来就接近满幅，直接截断会大片削波、听起来"炸"。
+     * 低于 [LIMIT_KNEE] 原样不动，超出的部分平滑压进剩下的余量里，永远到不了满幅。
+     */
+    private fun limit(x: Float): Short {
+        if (!x.isFinite()) {
+            broken = true
+            return 0
+        }
+        val a = kotlin.math.abs(x)
+        if (a <= LIMIT_KNEE) return x.toInt().toShort()
+        val room = 32767f - LIMIT_KNEE
+        val y = LIMIT_KNEE + room * kotlin.math.tanh((a - LIMIT_KNEE) / room)
+        return (if (x < 0) -y else y).toInt().toShort()
+    }
+
+    /** 湿声峰值包络，和它的起音 / 释放系数（按采样率算） */
+    private var wetEnv = 0f
+    private var wetAttack = 0.02f
+    private var wetRelease = 0.0001f
 
     private fun setup(sampleRate: Int) {
         rate = sampleRate
+        wetAttack = (1.0 - exp(-1.0 / (WET_ATTACK_S * sampleRate))).toFloat()
+        wetRelease = (1.0 - exp(-1.0 / (WET_RELEASE_S * sampleRate))).toFloat()
         val scale = sampleRate / 44100f
         // 延迟线要装得下最晚的一次早期反射加后期混响的预延迟
         delay = FloatArray((MAX_EARLY_MS / 1000f * sampleRate * (TAP_TIMES.last() + 0.5f)).toInt() + 2)
@@ -275,6 +351,8 @@ object EnvironmentAudio {
 
     /** 不加滤波时的截止频率（等于不处理） */
     private const val OPEN_CUTOFF = 20000f
+    /** 软限幅从这里开始压（约 -1.9 dBFS），之下完全不变 */
+    private const val LIMIT_KNEE = 26000f
     private const val WATER_CUTOFF = 450f
     /** 完全封闭的石头房里闷到多少 */
     private const val HARD_ROOM_CUTOFF = 10000f
@@ -288,4 +366,11 @@ object EnvironmentAudio {
     private const val MAX_EARLY_MS = 80f
     private const val SMOOTH_MS = 350f
     private const val ALLPASS_GAIN = 0.5f
+    /** 湿声峰值上限（约满幅的 30%）：响的歌回声也照样听得见，但叠上原声不会顶满 */
+    private const val WET_CEIL = 9800f
+    /** 湿声包络：起音 1ms（尖峰马上压住），释放 250ms（不会一抽一抽地忽大忽小） */
+    private const val WET_ATTACK_S = 0.001
+    private const val WET_RELEASE_S = 0.25
+    /** 回声最大时原声压低多少（wet 0.6 时约 -2.6 dB） */
+    private const val DRY_DUCK = 0.45f
 }

@@ -19,8 +19,6 @@ import com.mojang.blaze3d.opengl.GlTexture
 import com.mojang.blaze3d.opengl.GlTextureView
 import com.mojang.blaze3d.platform.NativeImage
 import com.mojang.blaze3d.systems.RenderSystem
-import com.mojang.blaze3d.textures.FilterMode
-import com.mojang.blaze3d.textures.AddressMode
 import com.mojang.blaze3d.textures.GpuTexture
 import com.mojang.blaze3d.textures.TextureFormat
 import net.minecraft.client.Minecraft
@@ -34,7 +32,8 @@ import net.minecraft.client.renderer.RenderPipelines
 import net.minecraft.client.renderer.texture.AbstractTexture
 import net.minecraft.client.renderer.texture.DynamicTexture
 import net.minecraft.network.chat.Component
-import net.minecraft.resources.ResourceLocation
+// 1.21.11 起这个类改名叫 Identifier；1.21.10 还叫 ResourceLocation，起个别名，下面的写法和 1.21.11 一样
+import net.minecraft.resources.ResourceLocation as Identifier
 import net.minecraft.world.phys.Vec3
 import org.joml.Matrix4f
 import net.minecraft.client.gui.Font
@@ -63,6 +62,7 @@ internal object GlCache {
         GlStateManager._colorMask(r, g, b, a)
     }
 }
+
 /**
  * 1.21.10 专用的几处写法（同一件事在不同 Minecraft 版本里 API 不一样）。
  * 每个版本在 src/mc<版本>/ 里放一份，构建时按版本选用，对外的样子完全一样。
@@ -77,7 +77,7 @@ internal object McCompat {
     /** 游戏（包括其他模组）已经加载完：加载画面已经消失 */
     fun gameLoaded(mc: Minecraft): Boolean = mc.overlay == null
 
-    /** 是不是在自己开的、看不见的 OpenGL 环境里画（只有 26.2 选 Vulkan 时的试验会这样） */
+    /** 是不是在自己开的、看不见的 OpenGL 环境里画（只有 26.x 选 Vulkan 时会这样） */
     val offscreenGl: Boolean get() = false
 
     /** 世界这一轮画完（只有选 Vulkan 时有事做） */
@@ -96,10 +96,10 @@ internal object McCompat {
     }
 
     // 原版全景资源由游戏管理，资源包也会生效；不提交主菜单按钮/文字。
-    private val menuCube by lazy { net.minecraft.client.renderer.CubeMap(net.minecraft.resources.ResourceLocation.withDefaultNamespace("textures/gui/title/background/panorama")) }
+    private val menuCube by lazy { net.minecraft.client.renderer.CubeMap(Identifier.withDefaultNamespace("textures/gui/title/background/panorama")) }
 
     private val menuOverlay by lazy {
-        val id = ResourceLocation.withDefaultNamespace("textures/gui/title/background/panorama_overlay.png")
+        val id = Identifier.withDefaultNamespace("textures/gui/title/background/panorama_overlay.png")
         ModernTexture({ (mc.textureManager.getTexture(id).getTexture() as GlTexture).glId() }, {})
     }
 
@@ -123,7 +123,7 @@ internal object McCompat {
         return true
     }
 
-    private val playerKeyCategory by lazy { KeyMapping.Category.register(net.minecraft.resources.ResourceLocation.fromNamespaceAndPath("dangomusic", "controls")) }
+    private val playerKeyCategory by lazy { KeyMapping.Category.register(Identifier.fromNamespaceAndPath("dangomusic", "controls")) }
 
     fun createPlayerKey(action: PlayerAction): KeyMapping =
         KeyMapping(action.translationKey, gameBindingKey(action.defaultKey).value, playerKeyCategory)
@@ -151,7 +151,7 @@ internal object McCompat {
 
     // ------------------------------------------------------------ 投影矩阵
 
-    /** 世界的投影矩阵：每帧世界画完时从显存里读出来（含视角摇晃，和原版画世界用的完全一样） */
+    /** 世界的投影矩阵：每帧世界画完时取一次，优先用 mixin 抄下来的那份，没抄到才从显存读（含视角摇晃，和原版画世界用的完全一样） */
     private val worldProjection = Matrix4f()
 
     /** 我们自己换上的正交投影（画屏幕上的东西用），可以嵌套 */
@@ -170,7 +170,7 @@ internal object McCompat {
     fun pushScreenProjection(m: Matrix4f) {
         val depth = screenProjections.size
         while (orthoBuffers.size <= depth) {
-            orthoBuffers.add(PerspectiveProjectionMatrixBuffer("BuWang Music ortho ${orthoBuffers.size}"))
+            orthoBuffers.add(PerspectiveProjectionMatrixBuffer("Dango Music ortho ${orthoBuffers.size}"))
         }
         screenProjections.addLast(Matrix4f(m))
         savedProjections.addLast(RenderSystem.getProjectionMatrixBuffer() to RenderSystem.getProjectionType())
@@ -190,7 +190,7 @@ internal object McCompat {
                 .first { it.type == Int::class.javaPrimitiveType && !Modifier.isStatic(it.modifiers) }
                 .apply { isAccessible = true }
         } catch (t: Throwable) {
-            DangoLogger.error("BuWang Music: cannot read projection buffer: {}", t)
+            DangoLogger.error("Dango Music: cannot read projection buffer: {}", t)
             null
         }
     }
@@ -282,13 +282,34 @@ internal object McCompat {
         bindFramebuffer(GL30.GL_FRAMEBUFFER, mainFramebuffer())   // 原版记的：主画面
         GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, draw)     // 实际的：我们的
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, read)
+        redirectDraw = draw
+        redirectRead = read
         try {
             block()
         } finally {
+            redirectDraw = -1
             bindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, draw)
             bindFramebuffer(GL30.GL_READ_FRAMEBUFFER, read)
             Gl.viewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3])
         }
+    }
+
+    /** [vanillaDraw] 里实际要画到的帧缓冲；-1 = 不在 vanillaDraw 里 */
+    private var redirectDraw = -1
+    private var redirectRead = -1
+
+    /**
+     * 原版每画完一批（RenderPass 结束）都会把帧缓冲绑回 0，也记进它自己的缓存；
+     * 再画下一批时缓存对不上，它就真的去绑主画面了，后面的东西全画到主画面上。
+     * 一批字换了字形贴图页就会分成好几批：发光时只有第一批落在发光画布上，其余的字没有光晕。
+     * 所以在 [vanillaDraw] 里每次可能开新一批之前调一下：被换掉了就重新借道。
+     */
+    private fun keepRedirect() {
+        if (redirectDraw < 0) return
+        if (GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING) == redirectDraw) return
+        bindFramebuffer(GL30.GL_FRAMEBUFFER, mainFramebuffer())
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, redirectDraw)
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, redirectRead)
     }
 
     /** 世界画完、开始画我们的东西之前：记下世界的投影，切到主画面 */
@@ -304,13 +325,14 @@ internal object McCompat {
      * （原版自己每次画都会重新绑，不用还原）
      */
     fun beforeDraw() {
-        for (unit in 0 until 4) GL33.glBindSampler(unit, 0)
+        // 我们最多用到 0..5 号单元（GlassText 合成时背景在 4、5 号）
+        for (unit in 0 until 6) GL33.glBindSampler(unit, 0)
     }
 
     // ------------------------------------------------------------ 镜头 / 窗口
 
-    fun cameraXRot(): Float = mc.gameRenderer.mainCamera.getXRot()
-    fun cameraYRot(): Float = mc.gameRenderer.mainCamera.getYRot()
+    fun cameraXRot(): Float = mc.gameRenderer.mainCamera.xRot
+    fun cameraYRot(): Float = mc.gameRenderer.mainCamera.yRot
     fun cameraPosition(): Vec3 = mc.gameRenderer.mainCamera.position()
 
     fun windowHandle(): Long = mc.window.handle()
@@ -326,15 +348,35 @@ internal object McCompat {
     /** 原版视图矩阵的当前值（[Fixed] 算 MVP 用） */
     fun modelView(): Matrix4fc = RenderSystem.getModelViewMatrix()
 
+    /**
+     * 我们自己的字用的缓冲（#44）。
+     * 不能用原版的 renderBuffers().bufferSource()：那是原版共用的（拿着的物品、界面里的物品图集 / 实体预览等也在用），
+     * 在我们的帧缓冲上对它 endBatch 会把原版还没画的东西一起画到我们的图层上。
+     * 而且字形换了贴图页时它会提前把上一批画掉，那一下不在 [vanillaDraw] 里，可能画到别的帧缓冲上。
+     */
+    private val textBuffers by lazy {
+        net.minecraft.client.renderer.MultiBufferSource.immediate(com.mojang.blaze3d.vertex.ByteBufferBuilder(256 * 1024))
+    }
+
+    /** 交给原版画字用的：每次要缓冲（换贴图页时会在这里提前画掉上一批）之前先确认还画在我们的帧缓冲上 */
+    private val redirectedText = net.minecraft.client.renderer.MultiBufferSource { type ->
+        keepRedirect()
+        textBuffers.getBuffer(type)
+    }
+
     /** 用原版字体画一段像素字（[pose] 是模型矩阵），画在当前绑定的帧缓冲上 */
     fun drawText(text: String, x: Float, y: Float, argb: Int, pose: Matrix4f) {
         val mc = Minecraft.getInstance()
-        val buffers = mc.renderBuffers().bufferSource()
-        mc.font.drawInBatch(
-            text, x, y, argb, false, pose, buffers,
-            Font.DisplayMode.SEE_THROUGH, 0, LightTexture.FULL_BRIGHT,
-        )
-        vanillaDraw { buffers.endBatch() }
+        val buffers = textBuffers
+        // 整段放在 vanillaDraw 里：中途因为换贴图页提前画掉的那一批也画在我们的帧缓冲上
+        vanillaDraw {
+            mc.font.drawInBatch(
+                text, x, y, argb, false, pose, redirectedText,
+                Font.DisplayMode.SEE_THROUGH, 0, LightTexture.FULL_BRIGHT,
+            )
+            keepRedirect()
+            buffers.endBatch()
+        }
     }
 
     /** 点阵字可以攒成一批交给原版（[drawTexts]） */
@@ -343,14 +385,17 @@ internal object McCompat {
     /** 一批点阵字一起交给原版：字都放进同一个缓冲，最后只收尾、换帧缓冲一次 */
     fun drawTexts(items: List<VanillaText>) {
         val mc = Minecraft.getInstance()
-        val buffers = mc.renderBuffers().bufferSource()
-        for (t in items) {
-            mc.font.drawInBatch(
-                t.text, t.x, t.y, t.argb, false, t.pose, buffers,
-                Font.DisplayMode.SEE_THROUGH, 0, LightTexture.FULL_BRIGHT,
-            )
+        val buffers = textBuffers
+        vanillaDraw {
+            for (t in items) {
+                mc.font.drawInBatch(
+                    t.text, t.x, t.y, t.argb, false, t.pose, redirectedText,
+                    Font.DisplayMode.SEE_THROUGH, 0, LightTexture.FULL_BRIGHT,
+                )
+            }
+            keepRedirect()
+            buffers.endBatch()
         }
-        vanillaDraw { buffers.endBatch() }
     }
 
     fun currentScreen(): Screen? = Minecraft.getInstance().screen
@@ -359,7 +404,7 @@ internal object McCompat {
         Minecraft.getInstance().setScreen(screen)
     }
 
-    /** 能不能用 OpenGL 画（26.x 起可以选 Vulkan，那时我们画不了） */
+    /** 能不能用 OpenGL 画（26.x 选了 Vulkan、又开不出自己的 OpenGL 环境时才不能） */
     val glAvailable: Boolean get() = true
 
     /** 原版开始画界面之前（只有 26.x 用到） */
@@ -377,14 +422,6 @@ internal object McCompat {
         return Component.literal(message.substring(0, at)).append(link).append(message.substring(at + copyText.length))
     }
 
-    /** 玩家进入世界后显示本地提示，不发送服务器聊天。 */
-    fun showChatMessage(message: String, copyText: String, copyHint: String): Boolean {
-        val client = Minecraft.getInstance()
-        if (client.player == null) return false
-        client.gui.chat.addMessage(copyableChatMessage(message, copyText, copyHint))
-        return true
-    }
-
     /** 不能用 OpenGL 时提示玩家（这些版本一定能用） */
     fun notifyNoGl(again: Boolean = false) {}
 
@@ -399,7 +436,7 @@ internal object McCompat {
         val texture = DynamicTexture({ name }, native)
         // 原版的贴图名只能用小写字母、数字和 / . _ -
         val path = "dynamic/" + name.lowercase().replace(Regex("[^a-z0-9/._-]"), "_") + "_" + textureCount++
-        val id = ResourceLocation.fromNamespaceAndPath("dangomusic", path)
+        val id = Identifier.fromNamespaceAndPath("dangomusic", path)
         val manager = mc.textureManager
         manager.register(id, texture)
         return ModernTexture({ (texture.getTexture() as GlTexture).glId() }, { manager.release(id) })
@@ -412,45 +449,67 @@ internal object McCompat {
  * 原版按顺序画，它就在 HUD 上面了。
  */
 private object ScreenLayer {
-    private val id = ResourceLocation.fromNamespaceAndPath("dangomusic", "screen_layer")
-    private var texture: LayerTexture? = null
-    private var framebuffer = 0
-    private var width = 0
-    private var height = 0
     private val transparent = floatArrayOf(0f, 0f, 0f, 0f)
+
+    /**
+     * 同一帧里可能画好几次（HUD 一次、我们的界面一次……），原版要到最后才真正贴上去：
+     * 共用一张贴图的话，后画的会把先画的盖掉，HUD 那块就显示成别的内容（#44）。所以每次用各自的贴图。
+     */
+    private val slots = ArrayList<Slot>()
+    private var frame: GuiGraphics? = null
+    private var used = 0
+
+    private class Slot(index: Int) {
+        val id: Identifier = Identifier.fromNamespaceAndPath("dangomusic", if (index == 0) "screen_layer" else "screen_layer_$index")
+        var texture: LayerTexture? = null
+        var framebuffer = 0
+        var width = 0
+        var height = 0
+
+        fun ensure(w: Int, h: Int) {
+            if (w == width && h == height && texture != null) return
+            val manager = Minecraft.getInstance().textureManager
+            if (texture != null) manager.release(id)
+            val t = LayerTexture(w, h)
+            manager.register(id, t)
+            texture = t
+
+            if (framebuffer == 0) framebuffer = GL30.glGenFramebuffers()
+            val previous = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING)
+            GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, framebuffer)
+            GL30.glFramebufferTexture2D(GL30.GL_DRAW_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, t.glId, 0)
+            GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, previous)
+            width = w
+            height = h
+        }
+    }
+
+    /** 这一帧的下一张贴图（原版每帧新建一个 GuiGraphics，换了就是新的一帧） */
+    private fun nextSlot(graphics: GuiGraphics): Slot {
+        if (graphics !== frame) {
+            frame = graphics
+            used = 0
+        }
+        if (used == slots.size) slots += Slot(used)
+        return slots[used++]
+    }
 
     private class LayerTexture(w: Int, h: Int) : AbstractTexture() {
         init {
             val device = RenderSystem.getDevice()
             val t = device.createTexture(
-                "BuWang Music screen",
+                "Dango Music screen",
                 GpuTexture.USAGE_TEXTURE_BINDING or GpuTexture.USAGE_RENDER_ATTACHMENT,
                 TextureFormat.RGBA8, w, h, 1, 1,
             )
             texture = t
             textureView = device.createTextureView(t)
-            t.setTextureFilter(FilterMode.NEAREST, false)
-            t.setAddressMode(AddressMode.CLAMP_TO_EDGE)
+            // 1.21.10 还没有采样器对象：过滤和边缘方式设在贴图上
+            setFilter(false, false)
+            setClamp(true)
         }
 
         val glId: Int get() = (texture as GlTexture).glId()
-    }
-
-    private fun ensure(w: Int, h: Int) {
-        if (w == width && h == height && texture != null) return
-        val manager = Minecraft.getInstance().textureManager
-        if (texture != null) manager.release(id)
-        val t = LayerTexture(w, h)
-        manager.register(id, t)
-        texture = t
-
-        if (framebuffer == 0) framebuffer = GL30.glGenFramebuffers()
-        val previous = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING)
-        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, framebuffer)
-        GL30.glFramebufferTexture2D(GL30.GL_DRAW_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, t.glId, 0)
-        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, previous)
-        width = w
-        height = h
     }
 
     fun draw(graphics: GuiGraphics, block: () -> Unit) {
@@ -458,13 +517,16 @@ private object ScreenLayer {
         val w = window.width
         val h = window.height
         if (w <= 0 || h <= 0) return
-        ensure(w, h)
+        val slot = nextSlot(graphics)
+        slot.ensure(w, h)
 
         val state = GlState()
         try {
             // 读：主画面（玻璃要模糊的背景从这里抓）；写：我们的透明贴图
-            McCompat.bindFramebuffer(GL30.GL_READ_FRAMEBUFFER, McCompat.mainFramebuffer())
-            McCompat.bindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, framebuffer)
+            val main = McCompat.mainFramebuffer()
+            McCompat.bindFramebuffer(GL30.GL_READ_FRAMEBUFFER, main)
+            McCompat.bindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, slot.framebuffer)
+            me.sorihiko.dango.ui.glass.GlassBackdrop.mainSource = main
             Gl.viewport(0, 0, w, h)
             Gl.scissor(false)
             Gl.colorMask(true, true, true, true)
@@ -473,8 +535,10 @@ private object ScreenLayer {
             block()
         } finally {
             Gl.premultipliedTarget = false
+            me.sorihiko.dango.ui.glass.GlassBackdrop.mainSource = 0
             state.restore()
         }
+        val id = slot.id
 
         // 整张贴到界面上：一个像素对一个像素（先把界面缩放抵消掉）；OpenGL 贴图是从下往上存的，v 反过来取
         val pose = graphics.pose()
@@ -508,14 +572,14 @@ abstract class CompatScreen(title: Component) : Screen(title) {
             if (sink !in children()) addWidget(sink)
             if (focused !== sink) {
                 focused = sink
-                me.sorihiko.dango.DangoLogger.info("BuWang Music: text input on (system IME allowed)")
+                me.sorihiko.dango.DangoLogger.info("Dango Music: text input on (system IME allowed)")
             }
             // IMBlocker 只认"最近画过"的输入框：它在原版画输入框时（会问一次 isFocused）记下时间。
             // 隐藏的输入框不画，就每帧在我们画界面时替它问一次，让 IMBlocker 当它在屏幕上
             sink.isFocused
         } else if (focused === sink) {
             focused = null
-            me.sorihiko.dango.DangoLogger.info("BuWang Music: text input off")
+            me.sorihiko.dango.DangoLogger.info("Dango Music: text input off")
         }
     }
 

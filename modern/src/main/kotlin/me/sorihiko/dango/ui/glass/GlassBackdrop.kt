@@ -1,8 +1,8 @@
 package me.sorihiko.dango.ui.glass
 
+import me.sorihiko.dango.lyrics.PostFx
 import me.sorihiko.dango.modern.Gl
 import me.sorihiko.dango.modern.GlState
-import me.sorihiko.dango.modern.Imm
 import me.sorihiko.dango.modern.ModernGl
 import me.sorihiko.dango.shader.impls.QuadShader
 import me.sorihiko.dango.shader.impls.ui.GlassBlurShader
@@ -38,6 +38,8 @@ class GlassBackdrop {
 
     val softTexture: Int get() = softA.texture
     val frostTexture: Int get() = frostA.texture
+    /** 原分辨率、不模糊的那张（玻璃字的清透折射用） */
+    val sharpTexture: Int get() = captureTexture
 
     var ready = false
         private set
@@ -58,8 +60,14 @@ class GlassBackdrop {
 
         // 高版本没有 glPushAttrib：自己记下状态，最后原样恢复（帧缓冲、视口、混合、贴图……）
         val state = GlState()
-        val sourceFbo = GL11.glGetInteger(if (fromDrawTarget) GL30.GL_DRAW_FRAMEBUFFER_BINDING else GL30.GL_READ_FRAMEBUFFER_BINDING)
+        val sourceFbo = when {
+            fromDrawTarget -> GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING)
+            mainSource > 0 -> mainSource
+            else -> GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING)
+        }
         try {
+            // 先切到 0 号单元再建贴图：不然新贴图会绑到光影正在用的单元上（#53）
+            Gl.activeTexture(GL13.GL_TEXTURE0)
             if (w != width || h != height || captureTexture == -1) resize(w, h)
 
             // resize 创建模糊目标时会改变绑定；采样仍须来自原来的画面。
@@ -127,22 +135,15 @@ class GlassBackdrop {
         }
     }
 
-    private fun fullscreenQuad() {
-        Imm.begin()
-        Imm.tex(0f, 0f); Imm.vertex(-1f, -1f)
-        Imm.tex(1f, 0f); Imm.vertex(1f, -1f)
-        Imm.tex(1f, 1f); Imm.vertex(1f, 1f)
-        Imm.tex(0f, 1f); Imm.vertex(-1f, 1f)
-        Imm.end()
-    }
+    private fun fullscreenQuad() = PostFx.quad()
 
-    fun delete() {
-        if (captureTexture != -1) Gl.deleteTexture(captureTexture)
-        captureTexture = -1
-        listOf(half, softA, softB, frostA, frostB).forEach { it.delete() }
-        width = 0
-        height = 0
-        ready = false
+    companion object {
+        /**
+         * 画在图层上时，背景该从哪张画面截（1.21.11：主画面）。
+         * 不能靠"当前读取的画面"：画歌词时原版可能把它换掉，截到的就成了刚画好的歌词，灵动岛会闪一下（#44）。
+         * 0 = 没指定，照旧截当前读取的画面。
+         */
+        @JvmField var mainSource = 0
     }
 }
 

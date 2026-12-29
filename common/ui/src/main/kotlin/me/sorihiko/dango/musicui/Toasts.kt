@@ -32,6 +32,8 @@ internal class Toasts {
         }
         if (show.isEmpty()) return
         show.removeAll { now - it.start > LIFE_MS }
+        if (show.isEmpty()) return
+        ui.flushTextNow()
 
         var y = area.bottom - 12f
         val maxW = min(460f, max(180f, area.width - 120f))

@@ -3,6 +3,7 @@ package me.sorihiko.dango.musicui
 import me.sorihiko.dango.DangoLogger
 import me.sorihiko.dango.i18n.I18n
 import me.sorihiko.dango.music.BiliSource
+import me.sorihiko.dango.music.bili.BiliImports
 import me.sorihiko.dango.music.MusicPlayer
 import me.sorihiko.dango.music.MusicSources
 import me.sorihiko.dango.music.NeteaseTrack
@@ -59,7 +60,8 @@ internal class BiliPage(private val screen: MusicScreen) {
         }
 
         val listTop = y + 44f
-        val list = LayoutBounds(body.x, listTop, body.width - 14f, body.bottom - listTop)
+        val listH = (body.bottom - ui.bottomInset - listTop).coerceAtLeast(60f)
+        val list = LayoutBounds(body.x, listTop, body.width - 14f, listH)
         val label = if (imported.isEmpty()) I18n.text("My favorites") else I18n.text("Imported songs")
         ui.text(label, list.x, list.y, 10f, Theme.TEXT_TERTIARY, Theme.FONT_SEMIBOLD)
         val content = LayoutBounds(list.x, list.y + 18f, list.width, list.height - 18f)
@@ -76,8 +78,10 @@ internal class BiliPage(private val screen: MusicScreen) {
         val w = ui.width(label, 11f, Theme.FONT_MEDIUM) + 44f
         val b = LayoutBounds(x, y, w, 26f)
         ui.card(b, if (!disabled && ui.hover(b)) Theme.CARD_HOVER else fill, 13f)
-        ui.icon(glyph, b.x + 15f, b.y + 13f, 11f, if (fill == RED) Theme.TEXT_PRIMARY else Theme.TEXT_SECONDARY)
-        ui.text(label, b.x + 27f, b.y + 8f, 11f, if (fill == RED) Theme.TEXT_PRIMARY else Theme.TEXT_SECONDARY, Theme.FONT_MEDIUM)
+        val onAccent = fill == RED
+        val ink = if (onAccent) Color.WHITE else Theme.TEXT_SECONDARY
+        ui.icon(glyph, b.x + 15f, b.y + 13f, 11f, ink)
+        ui.text(label, b.x + 27f, b.y + 8f, 11f, ink, Theme.FONT_MEDIUM)
         if (!disabled) ui.hits += b to action
         return b.right + 8f
     }
@@ -141,9 +145,19 @@ internal class BiliPage(private val screen: MusicScreen) {
             val p = playlists[i]
             val row = LayoutBounds(list.x, list.y + (r - frac) * rowH, list.width, rowH - 4f)
             if (ui.hover(row)) ui.card(row, Theme.CARD_HOVER, 10f)
-            ui.drawCover(LayoutBounds(row.x + 6f, row.y + 4f, 30f, 30f), CoverCache.playlist(p), 8f)
-            ui.text(ui.trim(p.name, row.right - 90f - (row.x + 46f), 12f), row.x + 46f, row.y + 5f, 12f, Theme.TEXT_PRIMARY, Theme.FONT_MEDIUM)
+            ui.drawCover(LayoutBounds(row.x + 6f, row.y + 4f, 30f, 30f), CoverCache.get("p:${p.id}", p.coverUrl), 8f)
+            ui.text(ui.trim(p.name, row.right - 96f - (row.x + 46f), 12f), row.x + 46f, row.y + 5f, 12f, Theme.TEXT_PRIMARY, Theme.FONT_MEDIUM)
             ui.text(I18n.format("%d songs", p.trackCount), row.x + 46f, row.y + 21f, 10f, Theme.TEXT_SECONDARY)
+            val imported = BiliSource.importedKey(p.id) != null
+            if (imported) {
+                val del = LayoutBounds(row.right - 26f, row.y + 9f, 18f, 18f)
+                if (ui.hover(del)) ui.card(del, Theme.CARD_HOVER, 9f)
+                ui.icon("×", del.x + 9f, del.y + 9f, 11f, Theme.TEXT_TERTIARY)
+                ui.hits += del to {
+                    BiliSource.importedKey(p.id)?.let { BiliImports.remove(it) }
+                    Library.reloadPlaylists()
+                }
+            }
             ui.hits += row to { screen.openPlaylist(p, Page.BILI) }
         }
         ui.endClip()

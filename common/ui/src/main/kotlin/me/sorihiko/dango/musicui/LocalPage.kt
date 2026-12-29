@@ -141,11 +141,22 @@ internal class LocalPage(private val screen: MusicScreen) {
             val show = if (value.isEmpty()) values.take(9) else (listOf(value) + values.take(8))
             for (v in show.distinct().take(10)) {
                 val label = if (mode == 3) LocalLibrary.label(v).ifEmpty { v } else v.ifEmpty { I18n.text("Unknown") }
-                val w = min(ui.width(label, 10f) + 22f, 180f)
+                val removable = mode == 3 && !LocalLibrary.isManaged(v)
+                val extra = if (removable) 16f else 0f
+                val w = min(ui.width(label, 10f) + 22f + extra, 196f)
                 if (vx + w > body.right) break
                 val chip = LayoutBounds(vx, y, w, 22f)
                 if (value == v) ui.card(chip, RED.copy(a = 0.22f), 11f) else ui.card(chip, Theme.CARD, 11f)
-                ui.text(ui.trim(label, w - 16f, 10f), chip.x + 8f, chip.y + 5f, 10f, if (value == v) RED else Theme.TEXT_SECONDARY)
+                ui.text(ui.trim(label, w - 16f - extra, 10f), chip.x + 8f, chip.y + 5f, 10f, if (value == v) RED else Theme.TEXT_SECONDARY)
+                if (removable) {
+                    val del = LayoutBounds(chip.right - 19f, chip.y + 3f, 16f, 16f)
+                    if (ui.hover(del)) ui.card(del, Theme.CARD_HOVER, 8f)
+                    ui.icon("×", del.x + 8f, del.y + 8f, 10f, Theme.TEXT_TERTIARY)
+                    ui.hits += del to {
+                        LocalLibrary.removeFolder(v)
+                        screen.clearLocalFolderFilter(v)
+                    }
+                }
                 ui.hits += chip to {
                     value = if (value == v) "" else v
                     scroll = 0
@@ -184,7 +195,8 @@ internal class LocalPage(private val screen: MusicScreen) {
         val listTop = y + 22f
 
         val rowH = 44f
-        rows = max(1, ((body.bottom - listTop) / rowH).toInt())
+        val listBottom = (body.bottom - ui.bottomInset).coerceAtLeast(listTop + rowH)
+        rows = max(1, ((listBottom - listTop) / rowH).toInt())
         scroll = scroll.coerceIn(0, max(0, shown.size - rows))
         scrollPos = ui.easeScroll(scrollPos, scroll, rows * 3)
         val first = kotlin.math.floor(scrollPos).toInt()

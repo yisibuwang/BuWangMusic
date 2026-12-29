@@ -3,6 +3,7 @@ package me.sorihiko.dango.modern
 import me.sorihiko.dango.font.CjkFont
 import me.sorihiko.dango.gfx.CjkRun
 import me.sorihiko.dango.gfx.Gfx
+import me.sorihiko.dango.gfx.GlassTextPass
 import me.sorihiko.dango.gfx.GlowPass
 import me.sorihiko.dango.gfx.GuiCanvas
 import me.sorihiko.dango.gfx.HudCanvas
@@ -11,6 +12,7 @@ import me.sorihiko.dango.gfx.Texture
 import me.sorihiko.dango.gfx.Textures
 import me.sorihiko.dango.gfx.WorldView
 import me.sorihiko.dango.lyrics.DeepGlow
+import me.sorihiko.dango.lyrics.GlassText
 import me.sorihiko.dango.shader.impls.QuadShader
 import me.sorihiko.dango.ui.GlassRenderContext
 import me.sorihiko.dango.ui.glass.GlassTarget
@@ -44,12 +46,10 @@ object ModernGfx : Gfx {
         return try {
             Imm.flush()
             copied = GlassTarget.createTexture(w, h)
-            // 读源是当前绑定的帧缓冲（正常就是屏幕；某些光影包会换成自己的 FBO）
             GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, sourceFbo)
             Gl.activeTexture(GL13.GL_TEXTURE0)
             Gl.bindTexture(copied)
             GL11.glCopyTexSubImage2D(GL11.GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h)
-            // 拷贝出来的纹理第 0 行是屏幕底部，而界面贴图按"第 0 行是顶部"采样，所以先翻一次
             val id = flipVertical(copied, w, h)
             ModernTexture({ id }, { Gl.deleteTexture(id) })
         } catch (t: Throwable) {
@@ -93,7 +93,6 @@ object ModernGfx : Gfx {
             ok = true
         } finally {
             GL30.glDeleteFramebuffers(fbo)
-            // 中途抛异常就把这张半成品贴图删掉，不然每次切主题漏一个纹理
             if (!ok) Gl.deleteTexture(target)
         }
         return target
@@ -160,6 +159,7 @@ object ModernGfx : Gfx {
     override val world: WorldView = ModernWorld
     override val glow: GlowPass = DeepGlow()
     override val hud: HudCanvas = ModernHud
+    override val glassText: GlassTextPass = GlassText()
 
     /** 画文字用的状态：透明混合、不测深度、不剔除背面（和 1.8.9 一样） */
     internal fun textState() {
@@ -245,6 +245,10 @@ object ModernText : TextCanvas {
     }
     override fun scale(x: Float, y: Float) {
         Fixed.pose.scale(x, y, 1f)
+    }
+    override fun skewX(t: Float) {
+        // 第二列的 x 分量：x' = x - t·y
+        Fixed.pose.mul(Matrix4f().m10(-t))
     }
 
     override fun color(r: Float, g: Float, b: Float, a: Float) = Fixed.color(r, g, b, a)
@@ -356,7 +360,7 @@ internal object VanillaTextBatch {
 // ---------------------------------------------------------------- 世界里的歌词
 
 object ModernWorld : WorldView {
-    /** 世界渲染结束时的模型矩阵（含镜头转向），由 Fabric 事件每帧设好 */
+    /** 世界渲染结束时的模型矩阵（含镜头转向），由 [ModernDango.worldRenderEnd] 每帧按镜头角度算好 */
     internal val basePose = Matrix4f()
 
     private val camera get() = McCompat.cameraPosition()

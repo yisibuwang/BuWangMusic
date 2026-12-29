@@ -112,7 +112,7 @@ internal class LoginDialog(private val screen: MusicScreen) {
         val w = 300f
         val h = 372f
         val box = LayoutBounds((ui.lw - w) / 2f, (ui.lh - h) / 2f, w, h)
-        ctx.drawGlass(box, Theme.GLASS_WINDOW)
+        Theme.drawPanel(ctx, box, 18f, shadow = Theme.DIALOG_SHADOW)
 
         val title = if (native || bili) I18n.text("Log in") + " · " + I18n.text(provider.label) else I18n.text("Log in to NetEase")
         ui.text(title, box.x + 20f, box.y + 20f, 18f, Theme.TEXT_PRIMARY, Theme.FONT_SEMIBOLD)
@@ -171,7 +171,7 @@ internal class LoginDialog(private val screen: MusicScreen) {
             val bw = ui.width(label, 12f, Theme.FONT_MEDIUM) + 28f
             val b = LayoutBounds(box.x + (w - bw) / 2f, qrBox.bottom + 48f, bw, 28f)
             ctx.drawShape(b, ShapeStyle(RED, 14f))
-            ui.text(label, b.x + 14f, b.y + 9f, 12f, Theme.TEXT_PRIMARY, Theme.FONT_MEDIUM)
+            ui.text(label, b.x + 14f, b.y + 9f, 12f, Color.WHITE, Theme.FONT_MEDIUM)
             hits += b to { if (bili) BiliLogin.start() else if (native) NativeLogin.start(provider) else NeteaseLogin.start() }
         }
     }
@@ -184,7 +184,7 @@ internal class LoginDialog(private val screen: MusicScreen) {
         val w = 520f
         val h = 392f
         val box = LayoutBounds((ui.lw - w) / 2f, (ui.lh - h) / 2f, w, h)
-        ctx.drawGlass(box, Theme.GLASS_WINDOW)
+        Theme.drawPanel(ctx, box, 18f, shadow = Theme.DIALOG_SHADOW)
         ui.text(I18n.text("Log in") + " · " + I18n.text(provider.label), box.x + 20f, box.y + 20f, 18f, Theme.TEXT_PRIMARY, Theme.FONT_SEMIBOLD)
         val closeB = LayoutBounds(box.right - 38f, box.y + 14f, 24f, 24f)
         ctx.drawShape(closeB, ShapeStyle(if (ui.hover(closeB)) Theme.CARD_HOVER else Theme.CARD, 12f))
@@ -228,7 +228,7 @@ internal class LoginDialog(private val screen: MusicScreen) {
             val bw = ui.width(label, 12f, Theme.FONT_MEDIUM) + 28f
             val b = LayoutBounds(box.x + (w - bw) / 2f, box.bottom - 44f, bw, 28f)
             ctx.drawShape(b, ShapeStyle(RED, 14f))
-            ui.text(label, b.x + 14f, b.y + 9f, 12f, Theme.TEXT_PRIMARY, Theme.FONT_MEDIUM)
+            ui.text(label, b.x + 14f, b.y + 9f, 12f, Color.WHITE, Theme.FONT_MEDIUM)
             hits += b to { NativeLogin.start(provider) }
         }
     }

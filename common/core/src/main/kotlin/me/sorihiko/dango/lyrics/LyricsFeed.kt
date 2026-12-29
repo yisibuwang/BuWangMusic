@@ -56,8 +56,8 @@ object LyricsFeed {
 
     /** 跟着当前播放预取，界面开不开都会跑（模块每 tick 调一次） */
     fun prefetch() {
-        if (!MusicPlayer.active) return
-        val track = MusicPlayer.current ?: return
+        if (!MusicPlayer.shownActive) return
+        val track = MusicPlayer.shownTrack ?: return
         val key = track.key
         if (cache.containsKey(key) || pending.contains(key)) return
         request(key, track)
@@ -69,12 +69,12 @@ object LyricsFeed {
      * 时间规则：下一句开始就换；最后一句按 [TAIL_MS] 算；间奏太长时最多挂到
      * 开始后 [HOLD_MS]，免得屏幕上一直停着上一句。暂停时保持原样（调用方自己决定要不要画）。
      */
-    fun line(positionMs: Long = MusicPlayer.positionMs): String? = current(positionMs)?.text
+    fun line(positionMs: Long = MusicPlayer.shownPositionMs): String? = current(positionMs)?.text
 
     /** 当前这一句的正文和翻译；没有翻译时 [Line.translation] 是空串 */
-    fun current(positionMs: Long = MusicPlayer.positionMs): Line? {
-        if (!MusicPlayer.active) return null
-        val track = MusicPlayer.current ?: return null
+    fun current(positionMs: Long = MusicPlayer.shownPositionMs): Line? {
+        if (!MusicPlayer.shownActive) return null
+        val track = MusicPlayer.shownTrack ?: return null
         val lyrics = of(track) ?: return null
         val index = lyrics.indexAt(positionMs)
         if (index < 0) return null
@@ -91,7 +91,10 @@ object LyricsFeed {
         if (!pending.add(key)) return
         fetcher.execute {
             try {
-                cache[key] = MusicSources.api(track.source).lyrics(track) ?: None
+                // 别的播放器放的、音源里配不上的歌：没有可查的 ID
+                val result = if (track.nativeId.startsWith(me.sorihiko.dango.music.SystemMedia.PLACEHOLDER_PREFIX)) null
+                    else MusicSources.api(track.source).lyrics(track)
+                cache[key] = result ?: None
             } catch (e: Exception) {
                 DangoLogger.warn("Lyrics request failed for {}: {}", track.name, e.toString())
                 cache[key] = None

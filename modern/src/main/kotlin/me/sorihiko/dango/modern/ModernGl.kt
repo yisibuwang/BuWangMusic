@@ -1,13 +1,9 @@
 package me.sorihiko.dango.modern
 
-import me.sorihiko.dango.DangoMusic
 import me.sorihiko.dango.font.FontManager
 import me.sorihiko.dango.font.UiFont
 import me.sorihiko.dango.shader.ShaderManager
 import me.sorihiko.dango.shader.impls.QuadShader
-import me.sorihiko.dango.shader.impls.glow.GlowCompositeShader
-import me.sorihiko.dango.shader.impls.glow.GlowDownsampleShader
-import me.sorihiko.dango.shader.impls.glow.GlowUpsampleShader
 import me.sorihiko.dango.shader.impls.ui.FontShader
 import me.sorihiko.dango.shader.impls.ui.GlassBlurShader
 import me.sorihiko.dango.shader.impls.ui.GlassShader
@@ -16,7 +12,7 @@ import me.sorihiko.dango.shader.impls.ui.ShapeShader
 
 /** 高版本平台层自己的 GL 资源：着色器和菜单字体（第一次游戏 tick 时初始化） */
 object ModernGl {
-    val shaderManager by lazy { ShaderManager(DangoMusic.instance.eventManager) }
+    val shaderManager by lazy { ShaderManager() }
     val fontManager = FontManager()
 
     private val fontCache = mutableMapOf<String, UiFont>()
@@ -30,9 +26,6 @@ object ModernGl {
         glReady = true
 
         shaderManager.register(QuadShader())
-        shaderManager.register(GlowDownsampleShader())
-        shaderManager.register(GlowUpsampleShader())
-        shaderManager.register(GlowCompositeShader())
         shaderManager.register(ShapeShader())
         shaderManager.register(FontShader())
         shaderManager.register(ImageShader())

@@ -32,7 +32,10 @@ object RoomAcoustics {
         val absorption: Float,
         /** 回声偏哪边：-1 左，1 右 */
         val pan: Float,
-    )
+    ) {
+        /** 全是正常的数（不是 NaN / 无穷） */
+        val finite: Boolean get() = enclosure.isFinite() && decaySeconds.isFinite() && earlyDelayMs.isFinite() && absorption.isFinite() && pan.isFinite()
+    }
 
     @Volatile var room: Room? = null
         private set
@@ -71,8 +74,10 @@ object RoomAcoustics {
         if (tick++ % INTERVAL != 0) return
         val pose = platform.player ?: run { room = null; smoothed = null; return }
         val measured = try { measure(platform, pose.eyeX, pose.eyeY, pose.eyeZ, pose.yaw) } catch (_: Exception) { null } ?: return
+        // 算出非有限值（NaN / 无穷）的这次不要；平均是 a + (b - a) / 2，混进一个 NaN 就再也出不来了（#65）
+        if (!measured.finite) return
         // 每次射线方向随机转一点，结果会抖：和上一次的平均一下
-        val last = smoothed
+        val last = smoothed?.takeIf { it.finite }
         val next = if (last == null) measured else Room(
             mix(last.enclosure, measured.enclosure), mix(last.decaySeconds, measured.decaySeconds),
             mix(last.earlyDelayMs, measured.earlyDelayMs), mix(last.absorption, measured.absorption), mix(last.pan, measured.pan))
@@ -92,6 +97,7 @@ object RoomAcoustics {
         var escaped = 0f
         var firstHits = 0
         var firstDistance = 0.0
+        val firstDistances = DoubleArray(RAYS)
         var absorbed = 0.0
         var hits = 0
         var left = 0.0
@@ -118,6 +124,7 @@ object RoomAcoustics {
                     break
                 }
                 if (bounce == 0) {
+                    firstDistances[firstHits] = hit.distance
                     firstHits++
                     firstDistance += hit.distance
                     // 近处的墙对左右感觉影响更大
@@ -142,7 +149,10 @@ object RoomAcoustics {
         val effective = (enclosure * (absorption + BASE_LOSS) + open).coerceIn(0.01f, 0.99f)
         // Eyring 公式：T60 = 0.161 · V / (−S · ln(1 − α))，平均自由程 l = 4V/S
         val decay = (0.161f * meanFree / 4f / -ln(1f - effective)).coerceIn(0.1f, 3.5f)
-        val early = (meanFree * 2f / SPEED_OF_SOUND * 1000f).coerceIn(2f, 80f)
+        // 第一次回声看近处的墙：用第一下碰到东西的距离的中位数。平均值会被从门窗穿出去、
+        // 碰到远处地形的几根射线拉得很大，延迟一直顶在上限（#65 实测石头房里 80ms 不落）
+        val nearest = if (firstHits > 0) firstDistances.copyOf(firstHits).also { it.sort() }[firstHits / 2].toFloat() else meanFree
+        val early = (nearest * 2f / SPEED_OF_SOUND * 1000f).coerceIn(2f, 80f)
         val pan = if (left + right > 1e-6) ((right - left) / (right + left)).toFloat() else 0f
         return Room(enclosure, decay, early, absorption, pan)
     }
@@ -167,6 +177,8 @@ object RoomAcoustics {
         if (n[axis] * dir[axis] < 0) n[axis] = -n[axis]
         x = n[0]; y = n[1]; z = n[2]
         val len = sqrt(x * x + y * y + z * z)
+        // 散开后长度几乎是 0（极少见）：就用镜面反射的方向，不然除出来是 NaN
+        if (!(len > 1e-9)) return
         dir[0] = x / len; dir[1] = y / len; dir[2] = z / len
     }
 

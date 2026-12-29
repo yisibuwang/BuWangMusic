@@ -8,9 +8,7 @@ import me.sorihiko.dango.music.MusicSource
 import me.sorihiko.dango.music.NeteaseTrack
 import me.sorihiko.dango.music.bili.BiliParts
 import me.sorihiko.dango.ui.LayoutBounds
-import me.sorihiko.dango.ui.ShapeStyle
 import me.sorihiko.dango.ui.Theme
-import me.sorihiko.dango.utils.Color
 import kotlin.math.max
 import kotlin.math.min
 
@@ -36,6 +34,8 @@ internal class PartsSheet(private val screen: MusicScreen) {
 
     var open = false
         private set
+
+    val panelRect: LayoutBounds get() = if (open || loading) panel else LayoutBounds()
 
     /** A row click: videos with parts open the drawer, everything else plays straight away. */
     fun pick(all: List<NeteaseTrack>, index: Int) {
@@ -118,17 +118,18 @@ internal class PartsSheet(private val screen: MusicScreen) {
         if (k <= 0.01f) return
 
         val ctx = ui.ctx
+        ui.flushTextNow()
         val w = min(430f, max(330f, win.width * 0.46f))
         val h = min(360f, win.height * 0.6f)
-        val x = bar.right - w
-        val y = bar.y - 12f - h * k
+        val anchorBottom = if (bar.width > 0f) bar.y - 12f else win.bottom - 16f
+        val rawX = if (bar.width > 0f) bar.right - w else win.x + (win.width - w) / 2f
+        val x = rawX.coerceIn(win.x + 12f, max(win.x + 12f, win.right - w - 12f))
+        val y = anchorBottom - h * k
         panel = LayoutBounds(x, y, w, h)
 
-        ctx.pushClip(win)
+        ui.beginClip(win)
         ctx.pushOpacity((k * 1.35f).coerceIn(0f, 1f))
-        // 不透明深色底，避免下面的列表文字透上来
-        ctx.drawShape(panel, ShapeStyle(Theme.PANEL, 14f))
-        ctx.drawShape(panel, ShapeStyle(Color(0f, 0f, 0f, 0f), 14f, 1f, Theme.HAIRLINE))
+        Theme.drawSolidPanel(ctx, panel, 16f, Theme.PANEL, Theme.PANEL_SHADOW, Theme.HAIRLINE)
 
         ui.text(ui.trim(track.name, w - 72f, 13f), panel.x + 16f, panel.y + 14f, 13f, Theme.TEXT_PRIMARY, Theme.FONT_MEDIUM)
         val sub = if (loading) I18n.text("Reading parts…") else I18n.format("Parts · %d", parts.size)
@@ -142,7 +143,7 @@ internal class PartsSheet(private val screen: MusicScreen) {
         if (loading) {
             ui.text(I18n.text("Reading parts…"), listRect.x + 12f, listRect.y + 8f, 11f, Theme.TEXT_SECONDARY)
             ctx.popOpacity()
-            ctx.popClip()
+            ui.endClip()
             return
         }
         val rowH = 30f
@@ -166,7 +167,7 @@ internal class PartsSheet(private val screen: MusicScreen) {
         }
         ui.endClip()
         ctx.popOpacity()
-        ctx.popClip()
+        ui.endClip()
     }
 
     private fun playPart(track: NeteaseTrack) {

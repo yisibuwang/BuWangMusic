@@ -60,7 +60,7 @@ import java.nio.ByteBuffer
 /** 26.3 起渲染层改名叫 renderpearl，GlStateManager 搬到了 renderpearl.backend.opengl */
 internal typealias GlStateManager = com.mojang.renderpearl.backend.opengl.GlStateManager
 
-/** 同步原版 GlStateManager 记的混合 / 颜色写入状态（26.x 起按每个颜色输出分开记） */
+/** 同步原版 GlStateManager 记的混合 / 颜色写入状态（26.2 起按每个颜色输出分开记） */
 internal object GlCache {
     /** 原版最多记 8 个颜色输出 */
     private const val TARGETS = 8
@@ -84,10 +84,10 @@ internal object GlCache {
  * 26.x 和 1.21.11 比又变了几处：
  * - 画东西分成"先收集、再统一画"两步，原版不再提供"马上画一段字"的方法，像素字改成我们自己画（字形贴图还是原版的）；
  * - 深度范围改成 0 到 1（以前是 -1 到 1），我们自己的正交投影要跟着换；
- * - 显卡接口可以选 Vulkan，选了 Vulkan 时我们没法用 OpenGL 画，只放音乐、提示一下。
+ * - 显卡接口可以选 Vulkan：选了 Vulkan 时自己开一个看不见的 OpenGL 环境来画，画完读回来交给原版；这个环境也开不出来时才只放音乐、提示一下。
  */
 internal object McCompat {
-    /** 游戏内一天中的时间（0..23999）；26.x 用 overworld clock */
+    /** 游戏内一天中的时间（0..23999）；不在世界里时是 null */
     fun levelDayTime(): Long? = Minecraft.getInstance().level?.getOverworldClockTime()
 
     /** 游戏（包括其他模组）已经加载完 */
@@ -128,11 +128,11 @@ internal object McCompat {
         ModernTexture({ (mc.textureManager.getTexture(id).getTexture() as GlTexture).glId() }, {})
     }
 
-    fun renderMenuBackdrop(parent: Screen?, advance: Boolean = true): Boolean {
+    fun renderMenuBackdrop(parent: Screen?): Boolean {
         if (mc.level != null) return false
         if (offscreenGl) {
             // 原版的全景在 Vulkan 那边：我们用同样的图自己画一份
-            VulkanBridge.drawMenuBackdrop(advance)
+            VulkanBridge.drawMenuBackdrop()
             return true
         }
         val state = GlState()
@@ -143,7 +143,7 @@ internal object McCompat {
             Gl.viewport(0, 0, mc.window.width, mc.window.height)
             Gl.scissor(false)
             Gl.colorMask(true, true, true, true)
-            val spin = MenuPanoramaRotation.advance(mc.gameRenderer.panorama(), (if (advance) mc.deltaTracker.realtimeDeltaTicks else 0f), mc.options.panoramaSpeed().get())
+            val spin = MenuPanoramaRotation.advance(mc.gameRenderer.panorama(), mc.deltaTracker.realtimeDeltaTicks, mc.options.panoramaSpeed().get())
             menuCube.render(10f, spin)
             MenuPanoramaOverlay.draw(menuOverlay, mc.window.width, mc.window.height)
         } finally {
@@ -184,8 +184,7 @@ internal object McCompat {
 
     // ------------------------------------------------------------ OpenGL / Vulkan
 
-    /** 原版显卡设备里真正干活的那个（OpenGL 的是 GlDevice，这个类不公开，只能反射拿） */
-    /** 26.3 起 GpuDevice 是接口，实现类（FrontendGpuDevice）里有个 backend 字段；按运行时的类去找 */
+    /** 原版显卡设备里真正干活的那个，只能反射拿：26.3 起 GpuDevice 是接口，实现类（FrontendGpuDevice）里有个 backend 字段，按运行时的类去找 */
     private var backendField: Field? = null
     private var backendSearched = false
 
@@ -202,7 +201,7 @@ internal object McCompat {
                 }
                 f?.apply { isAccessible = true } ?: error("no backend field in ${device.javaClass.name}")
             } catch (t: Throwable) {
-                DangoLogger.error("BuWang Music: cannot find GPU backend: {}", t)
+                DangoLogger.error("Dango Music: cannot find GPU backend: {}", t)
                 null
             }
         }
@@ -211,7 +210,7 @@ internal object McCompat {
 
     private var glChecked: Boolean? = null
 
-    /** 能不能用 OpenGL 画（视频设置里选了 Vulkan 时不能） */
+    /** 能不能用 OpenGL 画（选了 Vulkan 时试着自己开一个看不见的 OpenGL 环境，开不出来才不能） */
     val glAvailable: Boolean
         get() {
             glChecked?.let { return it }
@@ -222,7 +221,7 @@ internal object McCompat {
             }
             // Vulkan：试着自己开一个看不见的 OpenGL 环境
             offscreenGl = OffscreenGl.create()
-            if (!offscreenGl) DangoLogger.warn("BuWang Music: graphics backend is {} and no OpenGL is available, lyrics and the player screen are disabled", backend.javaClass.name)
+            if (!offscreenGl) DangoLogger.warn("Dango Music: graphics backend is {} and no OpenGL is available, lyrics and the player screen are disabled", backend.javaClass.name)
             glChecked = offscreenGl
             return offscreenGl
         }
@@ -243,13 +242,6 @@ internal object McCompat {
         return Component.literal(message.substring(0, at)).append(link).append(message.substring(at + copyText.length))
     }
 
-    /** 玩家进入世界后显示本地提示，不发送服务器聊天。 */
-    fun showChatMessage(message: String, copyText: String, copyHint: String): Boolean {
-        val player = mc.player ?: return false
-        player.sendSystemMessage(copyableChatMessage(message, copyText, copyHint))
-        return true
-    }
-
     /**
      * 不能用 OpenGL 时在聊天栏提示：进游戏时提示一次；[again] = true（按了打开播放器的键）时再提示，
      * 不然按 M 没反应，玩家不知道为什么（两秒内只提示一次，免得连按刷屏）
@@ -263,7 +255,7 @@ internal object McCompat {
         lastNoGlNotice = now
         player.sendSystemMessage(
             Component.literal(
-                "[BuWang Music] Lyrics and the music screen only work with OpenGL for now. " +
+                "[Dango Music] Lyrics and the music screen only work with OpenGL for now. " +
                     "Switch the graphics API to OpenGL in Video Settings (music still plays).",
             ),
         )
@@ -271,7 +263,7 @@ internal object McCompat {
 
     // ------------------------------------------------------------ 投影矩阵
 
-    /** 世界的投影矩阵：每帧世界画完时从显存里读出来（含视角摇晃，和原版画世界用的完全一样） */
+    /** 世界的投影矩阵：每帧世界画完时取一次，优先用 mixin 抄下来的那份，没抄到才从显存读（含视角摇晃，和原版画世界用的完全一样） */
     private val worldProjection = Matrix4f()
 
     /** 我们自己换上的正交投影（画屏幕上的东西用），可以嵌套 */
@@ -306,7 +298,7 @@ internal object McCompat {
         if (zeroToOneDepth) fixed.set(Matrix4f().translation(0f, 0f, 0.5f).scale(1f, 1f, 0.5f).mul(m))
         val depth = screenProjections.size
         while (orthoBuffers.size <= depth) {
-            orthoBuffers.add(ProjectionMatrixBuffer("BuWang Music ortho ${orthoBuffers.size}"))
+            orthoBuffers.add(ProjectionMatrixBuffer("Dango Music ortho ${orthoBuffers.size}"))
         }
         screenProjections.addLast(fixed)
         // 自己的 OpenGL 环境里画时，原版（Vulkan）的投影不用跟着换
@@ -330,7 +322,7 @@ internal object McCompat {
                 ?: fields.first { it.type == Int::class.javaPrimitiveType && !Modifier.isStatic(it.modifiers) })
                 .apply { isAccessible = true }
         } catch (t: Throwable) {
-            DangoLogger.error("BuWang Music: cannot read projection buffer: {}", t)
+            DangoLogger.error("Dango Music: cannot read projection buffer: {}", t)
             null
         }
     }
@@ -390,7 +382,7 @@ internal object McCompat {
         val backend = backend() ?: error("no GPU device")
         backend.javaClass.getDeclaredMethod(name).apply { isAccessible = true }
     } catch (t: Throwable) {
-        DangoLogger.error("BuWang Music: cannot find {}: {}", name, t)
+        DangoLogger.error("Dango Music: cannot find {}: {}", name, t)
         null
     }
 
@@ -454,7 +446,8 @@ internal object McCompat {
      * （原版自己每次画都会重新绑，不用还原）
      */
     fun beforeDraw() {
-        for (unit in 0 until 4) GL33.glBindSampler(unit, 0)
+        // 我们最多用到 0..5 号单元（GlassText 合成时背景在 4、5 号）
+        for (unit in 0 until 6) GL33.glBindSampler(unit, 0)
     }
 
     // ------------------------------------------------------------ 像素字
@@ -517,10 +510,6 @@ internal object McCompat {
     private val savedPose = Matrix4f()
     private val savedColor = FloatArray(4)
 
-    /**
-     * 用原版字体画一段像素字（[pose] 是模型矩阵），画在当前绑定的帧缓冲上。
-     * 字形和位置都照原版算（Font.prepareText），只是最后用我们自己的着色器画出来。
-     */
     /** 这些版本每个字本来就经过自己的合批画，不用再攒 */
     val batchesText: Boolean get() = false
 
@@ -529,6 +518,10 @@ internal object McCompat {
         for (t in items) drawText(t.text, t.x, t.y, t.argb, t.pose)
     }
 
+    /**
+     * 用原版字体画一段像素字（[pose] 是模型矩阵），画在当前绑定的帧缓冲上。
+     * 字形和位置都照原版算（Font.prepareText），只是最后用我们自己的着色器画出来。
+     */
     fun drawText(text: String, x: Float, y: Float, argb: Int, pose: Matrix4f) {
         if (offscreenGl) {
             // 原版的字形贴图在 Vulkan 那边，读不到：用同样的点阵图自己画，每个字的宽度问原版
@@ -609,7 +602,7 @@ internal object McCompat {
         return sdl > 0 && InputConstants.isKeyDown(sdl)
     }
 
-    /** 26.x 起当前界面归 Gui 管 */
+    /** 26.2 起当前界面归 Gui 管 */
     fun currentScreen(): Screen? = mc.gui.screen()
 
     fun setScreen(screen: Screen?) {
@@ -660,26 +653,26 @@ internal object OffscreenGl {
             org.lwjgl.sdl.SDLVideo.SDL_GL_SetAttribute(org.lwjgl.sdl.SDLVideo.SDL_GL_CONTEXT_MINOR_VERSION, 3)
             org.lwjgl.sdl.SDLVideo.SDL_GL_SetAttribute(org.lwjgl.sdl.SDLVideo.SDL_GL_CONTEXT_PROFILE_MASK, org.lwjgl.sdl.SDLVideo.SDL_GL_CONTEXT_PROFILE_CORE)
             org.lwjgl.sdl.SDLVideo.SDL_GL_SetAttribute(org.lwjgl.sdl.SDLVideo.SDL_GL_CONTEXT_FLAGS, org.lwjgl.sdl.SDLVideo.SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG)
-            val w = org.lwjgl.sdl.SDLVideo.SDL_CreateWindow("BuWang Music (offscreen)", 16, 16,
+            val w = org.lwjgl.sdl.SDLVideo.SDL_CreateWindow("Dango Music (offscreen)", 16, 16,
                 org.lwjgl.sdl.SDLVideo.SDL_WINDOW_OPENGL or org.lwjgl.sdl.SDLVideo.SDL_WINDOW_HIDDEN)
             if (w == 0L) {
-                DangoLogger.warn("BuWang Music: cannot create an offscreen OpenGL window: {}", org.lwjgl.sdl.SDLError.SDL_GetError() ?: "?")
+                DangoLogger.warn("Dango Music: cannot create an offscreen OpenGL window: {}", org.lwjgl.sdl.SDLError.SDL_GetError() ?: "?")
                 return false
             }
             val context = org.lwjgl.sdl.SDLVideo.SDL_GL_CreateContext(w)
             if (context == 0L) {
-                DangoLogger.warn("BuWang Music: cannot create an offscreen OpenGL context: {}", org.lwjgl.sdl.SDLError.SDL_GetError() ?: "?")
+                DangoLogger.warn("Dango Music: cannot create an offscreen OpenGL context: {}", org.lwjgl.sdl.SDLError.SDL_GetError() ?: "?")
                 org.lwjgl.sdl.SDLVideo.SDL_DestroyWindow(w)
                 return false
             }
             org.lwjgl.sdl.SDLVideo.SDL_GL_MakeCurrent(w, context)
             GL.createCapabilities()
             window = w
-            DangoLogger.info("BuWang Music: drawing through an offscreen OpenGL context on Vulkan: {} / {}",
+            DangoLogger.info("Dango Music: drawing through an offscreen OpenGL context on Vulkan: {} / {}",
                 GL11.glGetString(GL11.GL_RENDERER) ?: "?", GL11.glGetString(GL11.GL_VERSION) ?: "?")
             true
         } catch (t: Throwable) {
-            DangoLogger.error("BuWang Music: offscreen OpenGL failed: {}", t)
+            DangoLogger.error("Dango Music: offscreen OpenGL failed: {}", t)
             false
         }
     }
@@ -736,7 +729,7 @@ internal object VulkanBridge {
         if (readBuffer == null || readW != w || readH != h) {
             readBuffer?.close()
             readBuffer = RenderSystem.getDevice().createBuffer(
-                { "BuWang Music scene readback" }, GpuBuffer.USAGE_COPY_DST or GpuBuffer.USAGE_MAP_READ, w.toLong() * h * 4,
+                { "Dango Music scene readback" }, GpuBuffer.USAGE_COPY_DST or GpuBuffer.USAGE_MAP_READ, w.toLong() * h * 4,
             )
             readW = w
             readH = h
@@ -759,7 +752,7 @@ internal object VulkanBridge {
                     fresh = true
                 }
             } catch (t: Throwable) {
-                DangoLogger.warn("BuWang Music: reading the game image failed: {}", t.toString())
+                DangoLogger.warn("Dango Music: reading the game image failed: {}", t.toString())
             } finally {
                 pending = false
             }
@@ -797,7 +790,7 @@ internal object VulkanBridge {
             Triple(argb, w, h)
         }
     } catch (t: Throwable) {
-        DangoLogger.warn("BuWang Music: cannot load {}: {}", id, t.toString())
+        DangoLogger.warn("Dango Music: cannot load {}: {}", id, t.toString())
         null
     }
 
@@ -821,7 +814,7 @@ internal object VulkanBridge {
                 readImage(Identifier.fromNamespaceAndPath(id.namespace, "textures/" + id.path))
             }
         } catch (t: Throwable) {
-            DangoLogger.warn("BuWang Music: cannot load the pixel font: {}", t.toString())
+            DangoLogger.warn("Dango Music: cannot load the pixel font: {}", t.toString())
             null
         }
         return pixelFont
@@ -850,9 +843,9 @@ internal object VulkanBridge {
     }
 
     /** 我们的播放器在主菜单打开时：先在 [scene] 上画全景，再整张拷到当前要画的地方当背景 */
-    fun drawMenuBackdrop(advance: Boolean) {
+    fun drawMenuBackdrop() {
         val target = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING)
-        drawPanoramaScene(advance)
+        drawPanoramaScene(true)
         if (scene.framebuffer == 0) return
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, scene.framebuffer)
         GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, target)
@@ -891,7 +884,7 @@ internal class ScreenLayer(path: String) {
         init {
             val device = RenderSystem.getDevice()
             val t: GpuTexture = device.createTexture(
-                "BuWang Music layer",
+                "Dango Music layer",
                 GpuTexture.USAGE_TEXTURE_BINDING or GpuTexture.USAGE_RENDER_ATTACHMENT or GpuTexture.USAGE_COPY_DST,
                 GpuFormat.RGBA8_UNORM, w, h, 1, 1,
             )
@@ -1030,14 +1023,14 @@ abstract class CompatScreen(title: Component) : Screen(title) {
             if (sink !in children()) addWidget(sink)
             if (focused !== sink) {
                 focused = sink
-                me.sorihiko.dango.DangoLogger.info("BuWang Music: text input on (system IME allowed)")
+                me.sorihiko.dango.DangoLogger.info("Dango Music: text input on (system IME allowed)")
             }
             // IMBlocker 只认"最近画过"的输入框：它在原版画输入框时（会问一次 isFocused）记下时间。
             // 隐藏的输入框不画，就每帧在我们画界面时替它问一次，让 IMBlocker 当它在屏幕上
             sink.isFocused
         } else if (focused === sink) {
             focused = null
-            me.sorihiko.dango.DangoLogger.info("BuWang Music: text input off")
+            me.sorihiko.dango.DangoLogger.info("Dango Music: text input off")
             // 原版输入框失去焦点时会关掉 SDL 文字输入（只记一个使用者），拿回来，界面开着就一直打开
             Minecraft.getInstance().textInputManager().startTextInput(this)
         }

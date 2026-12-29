@@ -11,7 +11,7 @@ import javax.sound.sampled.SourceDataLine
 import kotlin.math.max
 
 /**
- * 内置网易云播放器：下载 mp3 → JLayer 解码 → Java Sound 输出（安卓等不带声音库的 Java 改用游戏的 OpenAL，见 [AudioOutput]）。
+ * 内置播放器（网易云 / QQ / 酷狗 / 本地 / B 站）：下载音频 → [AudioDecoder] / AAC 解码 → Java Sound 输出（安卓等不带声音库的 Java 改用游戏的 OpenAL，见 [AudioOutput]）。
  * 播放进度 = 起始偏移 + 声卡实际已经播放的时长，所以歌词同步是精确的，拖动进度条也没问题。
  */
 object MusicPlayer {
@@ -24,11 +24,16 @@ object MusicPlayer {
         private set
     @Volatile var message: String = ""
         private set
+    /** 正在放的这首实际拿到的音质（"FLAC"、"320K"、"AAC"…；还没加载好是 ""） */
+    @Volatile var playingQuality: String = ""
+        private set
 
     @Volatile var queue: List<NeteaseTrack> = emptyList()
         private set
     @Volatile var index = -1
         private set
+    /** 右键"下一首播放"排上、还没放到的歌（歌曲 key，最近排的在前）：随机播放时也先放它们 */
+    private val upNext = java.util.concurrent.CopyOnWriteArrayList<String>()
 
     @Volatile var shuffle = false
     /** 歌曲自然播完时重播当前曲目；手动切歌仍按队列 / Shuffle 工作。 */
@@ -97,21 +102,58 @@ object MusicPlayer {
         return best
     }
 
-    private fun clearBeats() = synchronized(beats) { beats.clear() }
+    private fun clearBeats() {
+        synchronized(beats) { beats.clear() }
+        Spectrum.clear()
+    }
 
     /** 最近检测到的鼓点：[0] 时间（歌曲内 ms），[1] 强度 0..1，从早到晚 */
     fun beatSnapshot(): Array<FloatArray> = synchronized(beats) {
         Array(beats.size) { val b = beats.elementAt(it); floatArrayOf(b.timeMs.toFloat(), b.strength) }
     }
 
+    // ---------------------------------------------------------------- 声卡时间 ↔ 歌曲时间（变速时进度靠它）
+
+    /** 写到声卡第 [outUs] 微秒的地方，对应歌里第 [songMs] 毫秒，之后每放 1ms 歌走 [speed] ms */
+    private class Anchor(val outUs: Long, val songMs: Double, val speed: Float)
+    private val anchors = ArrayDeque<Anchor>()
+
+    private fun clearAnchors() = synchronized(anchors) { anchors.clear() }
+
+    private fun anchor(outUs: Long, songMs: Double, speed: Float) = synchronized(anchors) {
+        anchors.addLast(Anchor(outUs, songMs, speed))
+        while (anchors.size > 160) anchors.removeFirst()   // 每块 20~30ms，声卡缓冲才 0.25 秒，留几秒足够
+    }
+
+    /** 声卡已经放到 [playedUs]：找它之前最近的一笔往后推 */
+    private fun songAt(playedUs: Long): Long? = synchronized(anchors) {
+        if (anchors.isEmpty()) return null
+        var a = anchors.first()
+        for (i in anchors.indices.reversed()) if (anchors[i].outUs <= playedUs) { a = anchors[i]; break }
+        (a.songMs + (playedUs - a.outUs) / 1000.0 * a.speed).toLong()
+    }
+
     val positionMs: Long
         get() = when (state) {
-            State.PLAYING -> positionBaseMs + seekBaseMs + (line?.positionMicros ?: 0L) / 1000
+            State.PLAYING -> {
+                val us = line?.positionMicros ?: 0L
+                positionBaseMs + (songAt(us) ?: (seekBaseMs + us / 1000))
+            }
             State.PAUSED -> pausedAtMs
             else -> 0L
         }
 
     val active: Boolean get() = current != null && (state == State.PLAYING || state == State.PAUSED || state == State.LOADING)
+
+    // ---------------------------------------------------------------- 别的播放器（系统媒体）
+
+    /** 自己没在放、别的播放器在放（设置里打开了"显示其它播放器"）：界面和 HUD 显示它，按钮也转给它 */
+    val external: Boolean get() = !active && SystemMedia.track != null
+    val shownTrack: NeteaseTrack? get() = if (external) SystemMedia.track else current
+    val shownState: State get() = if (external) (if (SystemMedia.playing) State.PLAYING else State.PAUSED) else state
+    val shownPositionMs: Long get() = if (external) SystemMedia.positionMs else positionMs
+    val shownDurationMs: Long get() = if (external) SystemMedia.durationMs else durationMs
+    val shownActive: Boolean get() = active || SystemMedia.track != null
 
     // ---------------------------------------------------------------- 队列控制
 
@@ -124,8 +166,54 @@ object MusicPlayer {
             return
         }
         queue = tracks
+        upNext.clear()
         this.radio = radio
         playIndex(startIndex)
+    }
+
+    /** 往队列里插歌 / 加歌的结果 */
+    enum class QueueAdd { ADDED, ALREADY, STARTED, REFUSED }
+
+    /** 能不能改本地的播放队列：放别的播放器的歌或一起听房间内由服务端托管时不直接改本地队列 */
+    val canEditQueue: Boolean
+        get() = !external && !party.inRoom
+
+    /** 现在没在放歌（或者队列是空的）：直接从这首开始放，队列就是这一首 */
+    private fun startWith(track: NeteaseTrack): QueueAdd {
+        queue = listOf(track)
+        upNext.clear()
+        radio = null
+        playIndex(0)
+        return QueueAdd.STARTED
+    }
+
+    /**
+     * 下一首播放：插在当前这首后面，不打断正在放的。已经在队列里的先挪过来（不会出现两遍）；
+     * 就是正在放的这首时不动
+     */
+    @Synchronized fun insertNext(track: NeteaseTrack): QueueAdd {
+        if (!canEditQueue || !canPlay(track)) return QueueAdd.REFUSED
+        val q = queue
+        if (!active || index !in q.indices) return startWith(track)
+        if (q[index].key == track.key) return QueueAdd.ALREADY
+        // 去掉队列里别处的同一首（当前这首保留），算出当前这首挪动后的位置
+        val cur = (0 until index).count { q[it].key != track.key }
+        val rest = q.filterIndexed { i, t -> i == index || t.key != track.key }
+        queue = rest.subList(0, cur + 1) + track + rest.subList(cur + 1, rest.size)
+        index = cur
+        upNext.remove(track.key)
+        upNext.add(0, track.key)
+        return QueueAdd.ADDED
+    }
+
+    /** 加到播放列表：接在队列最后，不打断正在放的；已经在队列里就不再加 */
+    @Synchronized fun enqueue(track: NeteaseTrack): QueueAdd {
+        if (!canEditQueue || !canPlay(track)) return QueueAdd.REFUSED
+        val q = queue
+        if (!active || index !in q.indices) return startWith(track)
+        if (q.any { it.key == track.key }) return QueueAdd.ALREADY
+        queue = q + track
+        return QueueAdd.ADDED
     }
 
     private val failedTracks = HashSet<String>()
@@ -162,12 +250,15 @@ object MusicPlayer {
         }
         if (!canPlay(track)) return
         index = idx
+        upNext.remove(track.key)
         val gen = ++generation
         stopLine()
         audio = null
         current = track
         state = State.LOADING
         message = "加载中…"
+        PlaybackQuality.override = null
+        playingQuality = ""
         loader.execute { load(gen, track) }
         if (radio != null && idx >= q.size - 2) extendRadio(null)
     }
@@ -225,6 +316,7 @@ object MusicPlayer {
         if (!canPlay(track)) return
         fallbackTried = false
         queue = listOf(track)
+        upNext.clear()
         radio = null
         index = 0
         val gen = ++generation
@@ -233,6 +325,8 @@ object MusicPlayer {
         current = track
         state = State.LOADING
         message = "加载中…"
+        PlaybackQuality.override = null
+        playingQuality = ""
         loader.execute { load(gen, track, startAt, paused) }
     }
 
@@ -242,6 +336,7 @@ object MusicPlayer {
         if (!canPlay(track)) return
         fallbackTried = false
         queue = tracks
+        upNext.clear()
         radio = null
         index = at
         val gen = ++generation
@@ -250,7 +345,27 @@ object MusicPlayer {
         current = track
         state = State.LOADING
         message = "加载中…"
+        PlaybackQuality.override = null
+        playingQuality = ""
         loader.execute { load(gen, track, startAt, paused) }
+    }
+
+    /** 播放栏上换音质：这首按新音质重新取地址、下载，从现在的位置接着放（暂停着的照旧暂停） */
+    @Synchronized fun reloadWithQuality(quality: AudioQuality) {
+        val track = current ?: return
+        if (!active || external || audioRelay) return
+        if (track.source == MusicSource.LOCAL || track.source == MusicSource.BILIBILI) return
+        PlaybackQuality.override = quality
+        fallbackTried = false
+        val position = positionMs
+        val paused = state == State.PAUSED
+        val gen = ++generation
+        stopLine()
+        audio = null
+        state = State.LOADING
+        message = "加载中…"
+        playingQuality = ""
+        loader.execute { load(gen, track, { position }, paused) }
     }
 
     /** 一起听：把播放列表镜像到播放器，供队列页面显示 */
@@ -286,6 +401,7 @@ object MusicPlayer {
     }
 
     fun next() {
+        if (external) return SystemMedia.next()
         if (party.inRoom) {
             party.requestNext()
             return
@@ -298,10 +414,17 @@ object MusicPlayer {
             else { val from = index; extendRadio { if (index == from) playIndex(from + 1) } }
             return
         }
+        // 随机播放时，"下一首播放"排上的歌先放（最近排的先放）
+        if (shuffle && q.size > 1) {
+            val cur = index
+            val forced = upNext.asSequence().map { k -> q.indexOfFirst { it.key == k } }.firstOrNull { it >= 0 && it != cur }
+            if (forced != null) return playIndex(forced)
+        }
         playIndex(if (shuffle && q.size > 1) pickRandom(q.size) else index + 1)
     }
 
     fun prev() {
+        if (external) return SystemMedia.prev()
         if (party.inRoom) {
             party.requestPrev()
             return
@@ -320,6 +443,7 @@ object MusicPlayer {
     }
 
     fun togglePause() {
+        if (external) return SystemMedia.togglePause()
         // 一起听：房主本地生效并由 tick 上报；成员要房主开放了暂停权限才生效
         if (party.inRoom && !party.isHost) {
             if (!party.canPause) {
@@ -352,6 +476,7 @@ object MusicPlayer {
     }
 
     fun seek(ms: Long) {
+        if (external) return SystemMedia.seek(ms)
         val bili = current?.source == MusicSource.BILIBILI
         if (party.inRoom && !party.isHost) {
             if (!party.canPause) {
@@ -385,6 +510,9 @@ object MusicPlayer {
     @Synchronized fun stop() {
         ++generation
         fallbackTried = false
+        upNext.clear()
+        PlaybackQuality.override = null
+        playingQuality = ""
         stopLine()
         audio = null
         biliMedia = null
@@ -410,6 +538,7 @@ object MusicPlayer {
                 if (gen != generation) return
                 if (bytes == null || bytes.size < 10_000) return fail(gen, "找不到这个本地文件了，刷新一下本地音乐")
                 audio = bytes
+                playingQuality = PlaybackQuality.describe(bytes, track.durationMs)
                 message = ""
                 trackGain = 1f
                 val start = (startAt?.invoke() ?: 0L).coerceIn(0L, max(0L, track.durationMs - 1000))
@@ -427,6 +556,7 @@ object MusicPlayer {
                 if (media == null) return fail(gen, "B 站音频取不到：链接可能过期、需要登录，或者这个稿件没有音轨")
                 biliMedia = media
                 audio = null
+                playingQuality = "AAC"
                 message = ""
                 trackGain = 1f
                 val start = (startAt?.invoke() ?: 0L).coerceIn(0L, max(0L, track.durationMs - 1000))
@@ -457,6 +587,7 @@ object MusicPlayer {
             if (gen != generation) return
             if (measuredDuration > 0) track.durationMs = measuredDuration
             audio = bytes
+            playingQuality = PlaybackQuality.describe(bytes, track.durationMs)
             message = when {
                 url.trialOnly -> "Preview only: membership is needed for the full song"
                 url.replaced -> "The original was unavailable, playing another version"
@@ -638,11 +769,13 @@ object MusicPlayer {
      * 原来用的是游戏的 OpenAL 就继续等它，等不到再按平常的顺序打开。
      */
     private fun reopenOutput(gen: Int, old: AudioOutput, rate: Int, channels: Int): AudioOutput? {
-        DangoLogger.info("Dango Music: game audio restarted, reopening output")
+        // Java Sound 线路卡住（换了默认设备，#55）：不用等游戏的声音系统，直接按平常的顺序在新的默认设备上重开
+        val javaSound = old is JavaSoundOutput
+        DangoLogger.info(if (javaSound) "BuWang Music: audio device changed, reopening output" else "BuWang Music: game audio restarted, reopening output")
         try { old.close() } catch (_: Exception) {}
         val format = AudioFormat(rate.toFloat(), 16, channels, true, false)
         var out: AudioOutput? = null
-        val deadline = System.currentTimeMillis() + 5000L
+        val deadline = System.currentTimeMillis() + if (javaSound) 0L else 5000L
         while (out == null && gen == generation && System.currentTimeMillis() < deadline) {
             out = platformOutput(format)
             if (out == null) Thread.sleep(100)
@@ -729,6 +862,9 @@ object MusicPlayer {
     fun playRelayTrack(tracks: List<NeteaseTrack>, at: Int, stream: java.io.InputStream, baseMs: Long = 0L) {
         val track = tracks.getOrNull(at) ?: return
         fallbackTried = false
+        upNext.clear()
+        PlaybackQuality.override = null
+        playingQuality = ""
         val gen = ++generation
         stopLine()
         audioRelay = true
@@ -775,6 +911,12 @@ object MusicPlayer {
             var avgEnergy = 0f
             var lastBeatMs = -1000f
 
+            val trackKey = current?.key
+            var stretcher: SoundStretcher? = null
+            var equalizer: Equalizer? = null
+            var outUs = 0L
+            var songOutMs = skipped.toDouble()
+            clearAnchors()
             var appliedVolume = -1f
             var pending = first
             while (gen == generation) {
@@ -832,15 +974,40 @@ object MusicPlayer {
                     }
                     lastBeatMs = decodedMs
                 }
+                // 频谱（播放器界面的可视化）
+                Spectrum.push(decodedMs.toLong(), pcm, len, ch, frame.rate)
                 avgEnergy = if (avgEnergy == 0f) energy else avgEnergy + (energy - avgEnergy) * (frameMs / 1000f).coerceAtMost(1f)
                 decodedMs += frameMs
-                // 音量均衡、环境音效（水下变闷、洞穴回声……）在鼓点检测之后加，不影响节奏判断
+                // 音量均衡、淡入淡出、变速变调、均衡器、环境音效在鼓点检测之后加，不影响节奏判断
                 val gain = trackGain * fadeGain(decodedMs - skipped, decodedMs)
                 if (gain != 1f) for (idx in 0 until len) pcm[idx] = (pcm[idx] * gain).toInt().coerceIn(-32768, 32767).toShort()
-                EnvironmentAudio.process(pcm, len, ch, frame.rate, frameMs)
-                val data = ByteArray(len * 2)
-                for (k in 0 until len) {
-                    val v = pcm[k].toInt()
+                val tune = SoundTuning.effective(trackKey)
+                var outPcm = pcm
+                var outLen = len
+                if (tune.bypass) {
+                    if (stretcher != null) stretcher = null
+                    songOutMs = (decodedMs - frameMs).toDouble()
+                } else {
+                    val st = stretcher ?: SoundStretcher(ch, frame.rate).also { stretcher = it }
+                    st.speed = tune.speed
+                    st.pitch = tune.pitch
+                    outPcm = st.process(pcm, len)
+                    outLen = st.lastLength
+                }
+                val outFrames = outLen / ch
+                val outMs = outFrames * 1000f / frame.rate
+                val chunkSongMs = songOutMs
+                anchor(outUs, chunkSongMs, tune.speed)
+                outUs += outFrames * 1_000_000L / frame.rate
+                songOutMs += outMs * tune.speed
+                if (outLen == 0) continue
+                val eqGains = tune.eq
+                if (eqGains == null) equalizer = null
+                else (equalizer ?: Equalizer(ch, frame.rate).also { equalizer = it }).process(outPcm, outLen, eqGains)
+                EnvironmentAudio.process(outPcm, outLen, ch, frame.rate, outMs)
+                val data = ByteArray(outLen * 2)
+                for (k in 0 until outLen) {
+                    val v = outPcm[k].toInt()
                     data[k * 2] = (v and 0xFF).toByte()
                     data[k * 2 + 1] = ((v shr 8) and 0xFF).toByte()
                 }
@@ -848,10 +1015,13 @@ object MusicPlayer {
                     out.write(data, 0, data.size)
                 } catch (e: Throwable) {
                     if (!out.lost || gen != generation) throw e
-                    // 游戏重启了声音系统：换一个新的输出，从这一块接着放（缓冲里没放完的零点几秒丢掉）
+                    // 游戏重启了声音系统或切换了输出设备：换一个新的输出，从这一块接着放
                     val reopened = reopenOutput(gen, out, frame.rate, frame.channels) ?: throw e
                     out = reopened
                     seekBaseMs = (decodedMs - frameMs).toLong()
+                    clearAnchors()
+                    anchor(0L, chunkSongMs, tune.speed)
+                    outUs = outFrames * 1_000_000L / frame.rate
                     appliedVolume = -1f
                     if (reopened.lost) throw e
                     reopened.setVolume(volume)
@@ -938,6 +1108,12 @@ object MusicPlayer {
             var lowPass = 0f
             var avgEnergy = 0f
             var lastBeatMs = -1000f
+            val trackKey = current?.key
+            var stretcher: SoundStretcher? = null
+            var equalizer: Equalizer? = null
+            var outUs = 0L
+            var songOutMs = seekBaseMs.toDouble()
+            clearAnchors()
             var appliedVolume = -1f
             while (gen == generation) {
                 if (index >= media.frameCount) {
@@ -997,18 +1173,57 @@ object MusicPlayer {
                     }
                     lastBeatMs = decodedMs
                 }
+                Spectrum.push(decodedMs.toLong(), pcm, samples, ch, media.sampleRate)
                 avgEnergy = if (avgEnergy == 0f) energy else avgEnergy + (energy - avgEnergy) * (frameMs / 1000f).coerceAtMost(1f)
                 decodedMs += frameMs
                 val gain = trackGain * fadeGain(decodedMs - seekBaseMs.toFloat(), decodedMs)
                 if (gain != 1f) for (i in 0 until samples) pcm[i] = (pcm[i] * gain).toInt().coerceIn(-32768, 32767).toShort()
-                EnvironmentAudio.process(pcm, samples, ch, media.sampleRate, frameMs)
-                val data = ByteArray(samples * 2)
-                for (i in 0 until samples) {
-                    val value = pcm[i].toInt()
+                val tune = SoundTuning.effective(trackKey)
+                var outPcm = pcm
+                var outLen = samples
+                if (tune.bypass) {
+                    if (stretcher != null) stretcher = null
+                    songOutMs = (decodedMs - frameMs).toDouble()
+                } else {
+                    val st = stretcher ?: SoundStretcher(ch, media.sampleRate).also { stretcher = it }
+                    st.speed = tune.speed
+                    st.pitch = tune.pitch
+                    outPcm = st.process(pcm, samples)
+                    outLen = st.lastLength
+                }
+                val outFrames = outLen / ch
+                val outMs = outFrames * 1000f / media.sampleRate
+                val chunkSongMs = songOutMs
+                anchor(outUs, chunkSongMs, tune.speed)
+                outUs += outFrames * 1_000_000L / media.sampleRate
+                songOutMs += outMs * tune.speed
+                if (outLen == 0) continue
+                val eqGains = tune.eq
+                if (eqGains == null) equalizer = null
+                else (equalizer ?: Equalizer(ch, media.sampleRate).also { equalizer = it }).process(outPcm, outLen, eqGains)
+                EnvironmentAudio.process(outPcm, outLen, ch, media.sampleRate, outMs)
+                val data = ByteArray(outLen * 2)
+                for (i in 0 until outLen) {
+                    val value = outPcm[i].toInt()
                     data[i * 2] = (value and 0xFF).toByte()
                     data[i * 2 + 1] = ((value shr 8) and 0xFF).toByte()
                 }
-                out.write(data, 0, data.size)
+                try {
+                    out.write(data, 0, data.size)
+                } catch (e: Throwable) {
+                    if (!out.lost || gen != generation) throw e
+                    val reopened = reopenOutput(gen, out, media.sampleRate, channels) ?: throw e
+                    out = reopened
+                    seekBaseMs = (decodedMs - frameMs).toLong()
+                    clearAnchors()
+                    anchor(0L, chunkSongMs, tune.speed)
+                    outUs = outFrames * 1_000_000L / media.sampleRate
+                    appliedVolume = -1f
+                    if (reopened.lost) throw e
+                    reopened.setVolume(volume)
+                    appliedVolume = volume
+                    reopened.write(data, 0, data.size)
+                }
             }
             if (finished && gen == generation) {
                 out?.drain()

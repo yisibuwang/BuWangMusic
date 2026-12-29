@@ -89,7 +89,7 @@ object BiliApi {
         return cookie.isNotEmpty()
     }
 
-    /** 登录状态存在 config/dangomusic/bilibili_cookie.txt，重启后自动恢复。 */
+    /** 登录状态存在用户凭证目录（见 CredentialStore）里的 bilibili_cookie.txt，重启后自动恢复。 */
     private fun ensureSession() {
         if (sessionLoaded) return
         sessionLoaded = true
@@ -121,7 +121,7 @@ object BiliApi {
     }
 
     private fun sessionFile(): java.io.File? = try {
-        me.sorihiko.dango.DangoMusic.instance.clientDir.resolve("bilibili_cookie.txt").toFile()
+        me.sorihiko.dango.DangoMusic.instance.credentialDir.resolve("bilibili_cookie.txt").toFile()
     } catch (e: Exception) {
         null
     }

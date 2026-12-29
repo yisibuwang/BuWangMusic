@@ -113,10 +113,14 @@ internal class PartyPage(private val screen: MusicScreen) {
             val caretX = if (code.isEmpty()) box.x + 18f else textX + shownWidth + 2f
             ui.ctx.drawShape(
                 LayoutBounds(caretX, box.y + 9f, 1.5f, 16f),
-                ShapeStyle(Color(1f, 1f, 1f, 0.9f), 0.75f),
+                ShapeStyle(Theme.TEXT_PRIMARY, 0.75f),
             )
         }
-        ui.hits += box to { codeFocused = true }
+        ui.hits += box to {
+            screen.top.searchFocused = false
+            screen.tracks.filterFocused = false
+            codeFocused = true
+        }
 
         ui.pill(LayoutBounds(box.right + 10f, y, 92f, 34f), Theme.TRACK, I18n.text("Join")) { submitCode() }
         y += 42f

@@ -57,10 +57,16 @@ class SongCardModule : Module() {
     private var context: GuiCanvas? = null
 
     private var dragging = false
+    private var wasDown = false
     private var dragDX = 0f
     private var dragDY = 0f
     private var appear = 0f
     private var lastNanos = 0L
+
+    override fun onDisable() {
+        dragging = false
+        HudDrag.release(this)
+    }
 
     /** 卡片正在显示（Lyrics 模块据此隐藏它自己的左上角信息） */
     val showing: Boolean get() = enabled && appear > 0.01f
@@ -74,11 +80,16 @@ class SongCardModule : Module() {
         val dt = if (lastNanos == 0L) 16f else ((now - lastNanos) / 1e6f).coerceAtMost(50f)
         lastNanos = now
 
-        val t = MusicPlayer.current
-        val visible = t != null && MusicPlayer.active &&
-            (MusicPlayer.state != MusicPlayer.State.PAUSED || showPaused.get())
+        val t = MusicPlayer.shownTrack
+        val visible = t != null && MusicPlayer.shownActive &&
+            (MusicPlayer.shownState != MusicPlayer.State.PAUSED || showPaused.get())
         appear += ((if (visible) 1f else 0f) - appear) * (1f - kotlin.math.exp(-dt / 120f))
-        if (appear < 0.01f || t == null) return
+        if (appear < 0.01f || t == null) {
+            dragging = false
+            HudDrag.release(this)
+            wasDown = DangoClient.platform.chatOpen && DangoClient.platform.isMouseDown(0)
+            return
+        }
 
         val platform = DangoClient.platform
         val uiScale = min(platform.windowWidth / 1280f, platform.windowHeight / 800f).coerceAtLeast(0.5f)
@@ -92,11 +103,12 @@ class SongCardModule : Module() {
         var x = posX.value * (lw - w)
         var y = posY.value * (lh - h)
 
-        // 打开聊天栏时可以拖动
+        // 打开聊天栏时可以拖动：要在卡片上按下才算，按着别处（比如拖着灵动岛）经过时不会被带走
         val chatOpen = platform.chatOpen
         val down = chatOpen && platform.isMouseDown(0)
         if (down) {
-            if (!dragging && mx in x..(x + w) && my in y..(y + h)) {
+            if (!dragging && !wasDown && mx in x..(x + w) && my in y..(y + h) &&
+                !HudDrag.onIsland(platform.mouseX.toFloat(), platform.mouseY.toFloat()) && HudDrag.claim(this)) {
                 dragging = true
                 dragDX = mx - x
                 dragDY = my - y
@@ -109,10 +121,12 @@ class SongCardModule : Module() {
             }
         } else {
             dragging = false
+            HudDrag.release(this)
         }
+        wasDown = down
 
         val ctx = context ?: DangoClient.gfx.newCanvas().also { context = it }
-        ctx.begin(true, mx.toInt(), my.toInt())
+        ctx.begin(true)
         try {
             ctx.pushScale(uiScale, uiScale, 1f)
             ctx.pushOpacity(appear)
@@ -142,7 +156,7 @@ class SongCardModule : Module() {
      *   0:14 ━━━━━━━━━━━━━━━━━━ -6:18
      */
     private fun drawCard(ctx: GuiCanvas, b: LayoutBounds, chatOpen: Boolean) {
-        val t = MusicPlayer.current ?: return
+        val t = MusicPlayer.shownTrack ?: return
         val k = scale.value
         ctx.drawGlass(b, cardGlass(k))
         if (chatOpen) ctx.drawShape(b, ShapeStyle(Color(0f, 0f, 0f, 0f), 24f * k, 1f, Theme.ACCENT))
@@ -155,7 +169,7 @@ class SongCardModule : Module() {
         if (loc != null) ctx.drawImage(cover, loc) else ctx.drawShape(cover, ShapeStyle(Theme.TRACK, 9f * k))
 
         // 右上角的声波（播放中跳动，暂停时变平）
-        val playing = MusicPlayer.state == MusicPlayer.State.PLAYING
+        val playing = MusicPlayer.shownState == MusicPlayer.State.PLAYING
         val now = System.nanoTime() / 1e9
         val bars = 5
         val bw = 2.6f * k
@@ -200,8 +214,8 @@ class SongCardModule : Module() {
         }
 
         // 进度：左边已播放，右边剩余（负号），中间粗进度条
-        val dur = MusicPlayer.durationMs
-        val pos = MusicPlayer.positionMs.coerceIn(0L, max(0L, dur))
+        val dur = MusicPlayer.shownDurationMs
+        val pos = MusicPlayer.shownPositionMs.coerceIn(0L, max(0L, dur))
         val ts = 10.5f * k
         val rowCy = b.bottom - pad - 5f * k
         val left = fmt(pos)

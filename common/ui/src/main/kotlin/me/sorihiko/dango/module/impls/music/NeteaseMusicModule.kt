@@ -19,14 +19,16 @@ import me.sorihiko.dango.module.values.ModuleValue
 import me.sorihiko.dango.music.EnvironmentAudio
 import me.sorihiko.dango.music.RoomAcoustics
 import me.sorihiko.dango.lyrics.LyricsFeed
-import me.sorihiko.dango.music.AccentTint
+import me.sorihiko.dango.music.AudioQuality
 import me.sorihiko.dango.music.ListeningStats
 import me.sorihiko.dango.music.MusicPlayer
 import me.sorihiko.dango.music.MusicScreen
+import me.sorihiko.dango.music.PlaybackQuality
+import me.sorihiko.dango.music.SystemMedia
+import me.sorihiko.dango.musicui.Accent
 import me.sorihiko.dango.ui.Theme
 import me.sorihiko.dango.ui.ThemeMode
 import me.sorihiko.dango.ui.ThemeTransition
-import me.sorihiko.dango.ui.mixColor
 import me.sorihiko.dango.music.NeteaseApi
 import me.sorihiko.dango.music.MusicSources
 import me.sorihiko.dango.music.MusicSource
@@ -70,10 +72,23 @@ class NeteaseMusicModule : Module() {
     @ModuleValue("Window height", "")
     private val windowH = FloatValue(0f, 1f, 0f, 4)
 
+    // 1.5.0（上游 1.8.0）起默认窗口不再铺满屏幕。以前只是挪过一下窗口的人，存下来的就是旧的铺满大小，
+    // 升级后第一次打开时把这种（宽高都占屏幕 90% 以上的）换成新的默认，只做一次，之后玩家拖成多大就是多大
+    @ModuleValue("Window layout", "")
+    private val windowLayout = IntValue(0, 1, 0)
+
     /** 玩家拖过的窗口位置大小 [x, y, 宽, 高]（占屏幕比例）；没拖过是 null */
-    fun windowFrame(): FloatArray? =
-        if (windowW.value <= 0f || windowH.value <= 0f) null
+    fun windowFrame(): FloatArray? {
+        if (windowLayout.value < 1) {
+            if (windowW.value >= 0.9f && windowH.value >= 0.9f) {
+                windowW.setValue(0f)
+                windowH.setValue(0f)
+            }
+            windowLayout.setValue(1)
+        }
+        return if (windowW.value <= 0f || windowH.value <= 0f) null
         else floatArrayOf(windowX.value, windowY.value, windowW.value, windowH.value)
+    }
 
     /** 记下窗口位置大小；null = 恢复默认 */
     fun setWindowFrame(frame: FloatArray?) {
@@ -141,6 +156,9 @@ class NeteaseMusicModule : Module() {
     @ModuleValue("Toggle lyrics", "Hotkey to turn lyrics on or off")
     private val keyLyrics = IntValue(-100, 255, 0)
 
+    @ModuleValue("Default audio quality", "Quality every song starts with; you can change it for the current song on the player bar")
+    private val audioQuality = IntValue(0, 2, 1)
+
     @ModuleValue("Volume normalization", "Keep songs at a similar loudness")
     private val normalize = BooleanValue(true)
 
@@ -161,6 +179,12 @@ class NeteaseMusicModule : Module() {
 
     @ModuleValue("Show sound rays", "Debug: draw the rays used to measure the room, and its numbers")
     private val envRays = BooleanValue(false)
+
+    @ModuleValue("Show other players", "When Dango isn't playing, show the song from another app on Windows (Spotify, Apple Music…) with lyrics")
+    private val systemMedia = BooleanValue(false)
+
+    @ModuleValue("Other player lyrics offset", "Other apps report their progress a little late; positive moves lyrics later, negative earlier")
+    private val systemMediaOffset = IntValue(-3000, 3000, 0)
 
     @ModuleValue("Check for updates", "Look for a newer release on GitHub once per launch and remind you")
     val checkUpdates = BooleanValue(true)
@@ -212,6 +236,20 @@ class NeteaseMusicModule : Module() {
     private fun changeVolume(d: Float) {
         volume.setValue((volume.value + d).coerceIn(0f, 1f))
         MusicPlayer.volume = volume.value
+    }
+
+    /** 播放栏左边的播放模式按钮：顺序 → 单曲循环 → 随机 → 顺序。返回切到的模式名（界面提示用） */
+    fun cyclePlayMode(): String {
+        val next = when {
+            shuffle.get() -> "Play in order"
+            repeatOne.get() -> "Shuffle"
+            else -> "Repeat one"
+        }
+        shuffle.set(next == "Shuffle")
+        repeatOne.set(next == "Repeat one")
+        MusicPlayer.shuffle = shuffle.get()
+        MusicPlayer.repeatOne = repeatOne.get()
+        return next
     }
 
     fun toggleShuffle() {
@@ -311,8 +349,11 @@ class NeteaseMusicModule : Module() {
 
     @EventHandler
     fun onHud(e: HudRenderEvent) {
-        // 播放器关闭时没有 MusicScreen 的每帧钩子，由 HUD 推进纯配色渐变（Song card / 灵动岛）
-        if (!MusicScreen.anyOpen) ThemeTransition.beginFrame(0f, 0f)
+        // 播放器关闭时没有 MusicScreen 的每帧钩子，由 HUD 推进配色渐变与封面强调色（Song card / 灵动岛）
+        if (!MusicScreen.anyOpen) {
+            ThemeTransition.beginFrame(0f, 0f)
+            Accent.tick(16f)
+        }
         if (!RoomAcoustics.debugRays) return
         val room = RoomAcoustics.room ?: return
         val lines = listOf(
@@ -325,29 +366,6 @@ class NeteaseMusicModule : Module() {
             hud.begin()
             lines.forEachIndexed { n, line -> hud.text(line, 4f, 60f + n * 10f, 0xFFFFFFFF.toInt(), true) }
             hud.end()
-        }
-    }
-
-    private var coverKey = ""
-    private var coverAt = 0L
-
-    /** 强调色跟着封面走：算好后每 tick 往目标色挪一点，换歌时不会一下子跳过去 */
-    private fun followCover() {
-        val track = MusicPlayer.current
-        val key = track?.key.orEmpty()
-        if (key != coverKey) {
-            coverKey = key
-            coverAt = System.nanoTime()
-        }
-        val target = if (accentCover.get()) AccentTint.track(track) else null
-        val shown = Theme.coverTint
-        Theme.coverTint = when {
-            !accentCover.get() -> null
-            target == null && shown != null && (System.nanoTime() - coverAt) / 1e6 < 1500 -> shown
-            target == null -> null
-            shown == null -> target
-            AccentTint.distance(shown, target) < 0.01f -> target
-            else -> mixColor(shown, target, 0.10f)
         }
     }
 
@@ -386,13 +404,20 @@ class NeteaseMusicModule : Module() {
             val mode = ThemeMode.of(theme.value)
             if (mode != Theme.mode) ThemeTransition.requestFade(mode)
         }
-        followCover()
+        Accent.enabled = accentCover.get()
         Theme.lyricAccent = lyricAccent.get()
         // 歌词预取：HUD 和 3D 歌词都从这里取，模块开关不影响
         LyricsFeed.prefetch()
         MusicSources.selected = MusicSource.values()[musicSource.value]
         DangoMusic.instance.platform.syncKeyBindings(keyBindings)
         UpdateChecker.tick(checkUpdates.get())
+        // 别的播放器：开关变了才启动 / 关掉后台读取
+        SystemMedia.enabled = enabled && systemMedia.get()
+        SystemMedia.offsetMs = systemMediaOffset.value.toLong()
+        // 放歌时（包括显示着的别的播放器在放）原版背景音乐让路；停了、暂停了，原版照常放
+        try {
+            DangoMusic.instance.platform.holdVanillaMusic(enabled && MusicPlayer.shownState == MusicPlayer.State.PLAYING)
+        } catch (_: Throwable) {}
         if (!enabled) return
         // 歌词模块一直开着（显示与否由 3D lyrics 控制）；等配置读回之后再检查
         if (++tickCount > 5) lyrics()?.let { if (!it.enabled) it.enabled = true }
@@ -403,6 +428,7 @@ class NeteaseMusicModule : Module() {
         MusicPlayer.repeatOne = repeatOne.get()
 
         MusicPlayer.normalize = normalize.get()
+        PlaybackQuality.default = AudioQuality.values()[audioQuality.value.coerceIn(0, 2)]
         MusicPlayer.crossSourceFallback = crossSourceFallback.get()
         MusicPlayer.fadeMs = if (fadePlayback.get()) 200 else 0
 

@@ -44,8 +44,6 @@ object I18n {
         if (source.endsWith(stopped)) return message(source.removeSuffix(stopped)) + " · " + text(stopped.removePrefix(" · "))
         val exact = text(source)
         if (exact != source) return exact
-        // 中文界面下运行期状态本来就是中文，按原文显示；下面的规则只用于中 → 英
-        if (language == CHINESE) return source
         for (prefix in messagePrefixes) {
             if (source.startsWith(prefix)) return text(prefix) + source.substring(prefix.length)
         }
@@ -58,7 +56,7 @@ object I18n {
         return source
     }
 
-    private val messagePrefixes = listOf("加载失败：", "播放失败：", "Load failed: ", "Playback failed: ")
+    private val messagePrefixes = listOf("加载失败：", "播放失败：")
     private val messagePatterns = listOf(
         Regex("正在加入一起听歌…") to "Joining Listen Together…",
         Regex("还没连进服务器，没法一起听歌") to "Not connected to a server, so Listen Together is unavailable",

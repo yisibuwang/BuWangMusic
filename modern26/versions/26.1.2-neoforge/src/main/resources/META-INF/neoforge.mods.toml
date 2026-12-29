@@ -22,7 +22,7 @@ config="dangomusic.mixins.json"
 [[dependencies.buwangmusic]]
 modId="neoforge"
 type="required"
-versionRange="[26.1.2,)"
+versionRange="[26.1,)"
 ordering="NONE"
 side="BOTH"
 

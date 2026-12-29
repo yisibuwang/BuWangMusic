@@ -4,17 +4,13 @@ import me.sorihiko.dango.DangoClient
 import me.sorihiko.dango.utils.Color
 
 /**
- * 液态玻璃主题：颜色、字体、玻璃材质预设，以及常用绘制辅助。
+ * 播放器主题：颜色、字体、玻璃/实心面板预设，以及常用绘制辅助。
  * 所有尺寸都是"逻辑像素"，整个菜单会按屏幕大小统一缩放。
  *
- * 颜色不写死在这里，而是来自当前 [palette]（深色 / 浅色两套，见 [Palette]）；
- * 换主题就是换 palette，过渡时由 [mixPalette] 逐帧插值。
+ * 颜色与材质来自当前 [palette]（透明液态玻璃 / 不透明深色 / 不透明浅色，见 [Palette]）；
+ * 换主题就是换 palette，过渡时由 [mixPalette] 逐帧插值并配合圆扩散动画。
  */
 object Theme {
-    // ---- 布局 ----
-    const val MENU_WIDTH = 880f
-    const val MENU_HEIGHT = 560f
-
     // ---- 字体 ----
     const val FONT_REGULAR = "Inter-Regular-cut.ttf"
     const val FONT_MEDIUM = "Inter-Medium-cut.ttf"
@@ -33,6 +29,9 @@ object Theme {
     /** 用户选的模式（切换请求时立刻更新，配色随后追上） */
     @Volatile
     var mode: ThemeMode = ThemeMode.CLEAR
+
+    /** 是否使用不透明实心面板（深色 / 浅色为 true，透明模式为 false） */
+    val solidPanels: Boolean get() = palette.solidPanels
 
     // ---- 颜色 ----
     /** 跟随封面时的强调色；null = 用预设配色 */
@@ -64,7 +63,7 @@ object Theme {
 
     val ICON_DISABLED: Color get() = palette.iconDisabled
 
-    /** 不透明面板底色（抽屉、提示条、取色器） */
+    /** 不透明面板底色（抽屉、提示条、取色器、实心 HUD） */
     val PANEL: Color get() = palette.panel
 
     /** 菜单没有世界时的兜底底色 */
@@ -73,21 +72,86 @@ object Theme {
     /** 窗口后面那一层压暗/提亮的遮罩 */
     val SCRIM: Color get() = palette.scrim
 
-    /** 叠在背景上的"提亮"（深色）或"压暗"（浅色）层 */
+    /** 叠在背景上的"提亮"（深底）或"压暗"（浅底）层 */
     fun overlay(alpha: Float): Color {
         val base = palette.overlayBase
         return Color(base.r, base.g, base.b, alpha)
     }
 
-    // ---- 玻璃材质：越靠前的层越亮 ----
+    // ---- 玻璃材质（透明模式及 SongCard 等使用） ----
     val GLASS_WINDOW: GlassStyle get() = palette.window
     val GLASS_SIDEBAR: GlassStyle get() = palette.sidebar
     val GLASS_MENU: GlassStyle get() = palette.menu
 
+    val GLASS_SELECTION = GlassStyle(
+        radius = 12f,
+        tint = Color(1f, 1f, 1f, 0.13f),
+        maxLuma = 0.48f,
+        saturation = 1.5f,
+        frost = 0.2f,
+        refraction = 10f,
+        bevel = 12f,
+        dispersion = 0.35f,
+        highlight = 1.1f,
+    )
+
     /** 选中块 / 当前播放行的底色 */
     val SELECTION: Color get() = palette.selection
 
+    // ---- 实心面板语义色（深色 / 浅色模式自动切换） ----
+    /** 实心播放器窗口四个角的圆角 */
+    const val WINDOW_RADIUS = 14f
+    /** 当前主题实际生效的窗口圆角（透明玻璃更圆润，实心面板偏紧凑） */
+    val windowRadius: Float get() = if (solidPanels) WINDOW_RADIUS else GLASS_WINDOW.radius
+    val PANEL_WINDOW: Color get() = palette.panelWindow
+    /** 浮在窗口上面的：底部胶囊、小弹窗、菜单、登录框 */
+    val PANEL_RAISED: Color get() = palette.panelRaised
+    val PANEL_BORDER: Color get() = palette.panelBorder
+    val PANEL_SELECTION: Color get() = palette.panelSelection
+    val PANEL_SELECTION_BORDER: Color get() = palette.panelSelectionBorder
+    val PANEL_SHADOW: ShadowStyle get() = palette.panelShadow
+    val DIALOG_SHADOW: ShadowStyle get() = palette.dialogShadow
+
     // ---- 绘制辅助 ----
+
+    /** 播放器主窗口背景：透明模式走液态玻璃，深色 / 浅色模式走不透明实心面板 */
+    fun drawWindow(context: RenderContext, bounds: LayoutBounds) {
+        if (solidPanels) {
+            drawSolidPanel(context, bounds, WINDOW_RADIUS, PANEL_WINDOW, DIALOG_SHADOW, PANEL_BORDER)
+        } else {
+            context.drawGlass(bounds, GLASS_WINDOW)
+        }
+    }
+
+    /**
+     * 悬浮面板（底部胶囊、音源菜单、右键菜单、EQ/变速/音质/加歌单弹窗、登录框）：
+     * - 透明模式默认走磨砂液态玻璃（传了显式 [fill] 且非默认值时按实心绘制）；
+     * - 深色 / 浅色模式走不透明实心面板 + 细边 + 阴影。
+     */
+    fun drawPanel(
+        context: RenderContext, bounds: LayoutBounds, radius: Float, fill: Color? = null,
+        shadow: ShadowStyle = PANEL_SHADOW, border: Color = PANEL_BORDER,
+    ) {
+        if (!solidPanels && fill == null) {
+            context.drawGlass(bounds, GLASS_MENU.copy(radius = radius, shadow = shadow))
+        } else {
+            drawSolidPanel(context, bounds, radius, fill ?: PANEL_RAISED, shadow, border)
+        }
+    }
+
+    /** 强制绘制不透明实心面板（用于抽屉、弹窗等不能透字的层） */
+    fun drawSolidPanel(
+        context: RenderContext, bounds: LayoutBounds, radius: Float, fill: Color = PANEL_RAISED,
+        shadow: ShadowStyle = PANEL_SHADOW, border: Color = PANEL_BORDER,
+    ) {
+        if (shadow.size > 0f) context.drawShape(bounds, ShapeStyle(Color.TRANSPARENT, radius, shadow = shadow))
+        if (border.a > 0f) context.drawShape(bounds, ShapeStyle(fill, radius, 1f, border))
+        else context.drawShape(bounds, ShapeStyle(fill, radius))
+    }
+
+    /** 选中的标签 / 行：淡色填充 + 细边（深底叠白、浅底叠黑） */
+    fun drawSelection(context: RenderContext, bounds: LayoutBounds, radius: Float) =
+        context.drawShape(bounds, ShapeStyle(PANEL_SELECTION, radius, 1f, PANEL_SELECTION_BORDER))
 
     fun textWidth(text: String, size: Float, fontPath: String): Float =
         DangoClient.gfx.uiTextWidth(text, size, fontPath)
@@ -116,7 +180,6 @@ object Theme {
         val length = size * 0.62f
         context.pushTranslate(cx, cy, 0f)
         context.pushRotate(angle, 0f, 0f, 1f)
-        // 尖端在原点、两臂向左展开；右移让图形视觉居中
         context.pushTranslate(length * 0.35f, 0f, 0f)
         for (dir in intArrayOf(-1, 1)) {
             context.pushRotate(45f * dir, 0f, 0f, 1f)

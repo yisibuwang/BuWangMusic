@@ -10,7 +10,6 @@ import me.sorihiko.dango.party.ListenParty
 import me.sorihiko.dango.ui.LayoutBounds
 import me.sorihiko.dango.ui.ShapeStyle
 import me.sorihiko.dango.ui.Theme
-import me.sorihiko.dango.utils.Color
 import kotlin.math.max
 import kotlin.math.min
 
@@ -30,10 +29,14 @@ internal class QueueSheet(private val screen: MusicScreen) {
     private var scroll = 0
     private var panel = LayoutBounds()
     private var closeRect = LayoutBounds()
+    private var coverBtnRect = LayoutBounds()
     private var listRect = LayoutBounds()
     private var rowH = 34f
     private var rows = 0
     private var drawn = 0
+
+    /** 抽屉这一帧占的区域（给 MusicScreen 挡住下面内容的悬停） */
+    val panelRect: LayoutBounds get() = panel
 
     fun toggle() {
         open = !open
@@ -53,38 +56,49 @@ internal class QueueSheet(private val screen: MusicScreen) {
         if (t < 0.01f) {
             panel = LayoutBounds()
             closeRect = LayoutBounds()
+            coverBtnRect = LayoutBounds()
             listRect = LayoutBounds()
             rows = 0
             drawn = 0
             return
         }
         val ctx = ui.ctx
+        // 先把底层的文字冲掉，保证抽屉底色完全盖住下层页面的文字
+        ui.flushTextNow()
         val items = tracks()
         val cur = currentIndex()
-        // 靠右的小面板：像从播放列表按钮弹出来的子窗口，不遮挡播放栏
+        // 靠右的小面板：有悬浮胶囊时贴在胶囊上方，没有胶囊（主页）时贴在窗口底边上方
         val w = min(412f, max(320f, win.width * 0.44f))
         val h = min(392f, win.height * 0.64f)
-        val x = bar.right - w
-        val y = bar.y - 10f - h * t
+        val anchorBottom = if (bar.width > 0f) bar.y - 10f else win.bottom - 16f
+        val rawX = if (bar.width > 0f) bar.right - w else win.x + (win.width - w) / 2f
+        val x = rawX.coerceIn(win.x + 12f, max(win.x + 12f, win.right - w - 12f))
+        val y = anchorBottom - h * t
         val box = LayoutBounds(x, y, w, h)
         panel = box
 
-        ctx.pushClip(win)
+        ui.beginClip(win)
         ctx.pushOpacity((t * 1.3f).coerceIn(0f, 1f))
-        // 不透明的深色底：下面页面的文字不会透过亚克力叠在列表上
-        ctx.drawShape(box, ShapeStyle(Theme.PANEL, 14f))
-        ctx.drawShape(box, ShapeStyle(Color(0f, 0f, 0f, 0f), 14f, 1f, Theme.HAIRLINE))
-        ui.card(LayoutBounds(box.x + 16f, box.y + 42f, box.width - 32f, 1f), Theme.SEPARATOR, 0f)
+        Theme.drawSolidPanel(ctx, box, 16f, Theme.PANEL, Theme.PANEL_SHADOW, Theme.HAIRLINE)
+        ui.card(LayoutBounds(box.x + 16f, box.y + 44f, box.width - 32f, 1f), Theme.SEPARATOR, 0f)
 
-        val title = if (ListenParty.inRoom) "一起听歌 · ${ListenParty.roomCode}" else "播放列表"
-        ui.text(title, box.x + 16f, box.y + 14f, 14f, Theme.TEXT_PRIMARY, Theme.FONT_SEMIBOLD)
+        val title = if (ListenParty.inRoom) I18n.text("Listen Together") + " · ${ListenParty.roomCode}" else I18n.text("Now Playing")
+        ui.text(title, box.x + 16f, box.y + 13f, 14f, Theme.TEXT_PRIMARY, Theme.FONT_SEMIBOLD)
         val sub = if (ListenParty.inRoom) "共享 · ${items.size} 首 · 房主 ${ListenParty.hostName}"
         else "本地 · ${items.size} 首"
-        ui.text(ui.trim(sub, box.width - 90f, 10f, Theme.FONT_REGULAR), box.x + 16f, box.y + 31f, 10f, Theme.TEXT_TERTIARY)
+        ui.text(ui.trim(sub, box.width - 150f, 10f, Theme.FONT_REGULAR), box.x + 16f, box.y + 31f, 10f, Theme.TEXT_TERTIARY)
 
-        closeRect = LayoutBounds(box.right - 36f, box.y + 9f, 26f, 24f)
-        ui.icon("✕", closeRect.x + 13f, closeRect.y + 12f, 11f, Theme.TEXT_SECONDARY)
-        ui.hits += closeRect to { close() }
+        closeRect = LayoutBounds(box.right - 34f, box.y + 10f, 24f, 24f)
+        if (ui.hover(closeRect)) ui.card(closeRect, Theme.CARD_HOVER, 12f)
+        ui.icon("✕", closeRect.x + 12f, closeRect.y + 12f, 11f, Theme.TEXT_SECONDARY)
+
+        // 「封面墙」快捷入口：跳转至完整队列页并切入封面墙视图
+        val coverLabel = I18n.text("Cover view")
+        val coverW = ui.width(coverLabel, 10.5f, Theme.FONT_SEMIBOLD) + 18f
+        coverBtnRect = LayoutBounds(closeRect.x - coverW - 8f, box.y + 11f, coverW, 22f)
+        ui.card(coverBtnRect, if (ui.hover(coverBtnRect)) Theme.CARD_HOVER else Theme.CARD, 11f)
+        ui.text(coverLabel, coverBtnRect.x + 9f, coverBtnRect.y + 6f, 10.5f,
+            if (ui.hover(coverBtnRect)) RED else Theme.TEXT_SECONDARY, Theme.FONT_SEMIBOLD)
 
         val top = box.y + 52f
         val bottom = box.bottom - 10f
@@ -110,7 +124,7 @@ internal class QueueSheet(private val screen: MusicScreen) {
         }
 
         ctx.popOpacity()
-        ctx.popClip()
+        ui.endClip()
     }
 
     private fun drawRow(track: NeteaseTrack, index: Int, row: LayoutBounds, playing: Boolean) {
@@ -145,6 +159,11 @@ internal class QueueSheet(private val screen: MusicScreen) {
         if (!open) return false
         val x = px.toFloat()
         val y = py.toFloat()
+        if (coverBtnRect.contains(px, py)) {
+            close()
+            screen.openCoverQueue()
+            return true
+        }
         if (closeRect.contains(px, py) || !panel.contains(px, py)) {
             close()
             return true

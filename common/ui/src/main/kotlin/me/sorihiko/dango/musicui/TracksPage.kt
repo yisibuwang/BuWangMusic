@@ -20,6 +20,7 @@ import me.sorihiko.dango.utils.Color
 
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.min
 
 /**
@@ -100,7 +101,7 @@ internal class TracksPage(private val screen: MusicScreen) {
     }
 
     fun scroll(wheel: Int, rows: Int) {
-        if (ScreenState.coverView) {
+        if (tracksPage && ScreenState.coverView) {
             cfTarget += if (wheel > 0) -1 else 1
             return
         }
@@ -299,7 +300,7 @@ internal class TracksPage(private val screen: MusicScreen) {
         val p = state.opened
         if (state.page == Page.PLAYLIST && p != null) {
             val cv = LayoutBounds(x, y, 96f, 96f)
-            ui.drawCover(cv, CoverCache.playlistRounded(p, 0.1f), 12f)
+            ui.drawCover(cv, CoverCache.playlistRoundedLarge(p, 0.1f), 12f)
             x = cv.right + 18f
             headerH = 112f
         }
@@ -344,8 +345,8 @@ internal class TracksPage(private val screen: MusicScreen) {
             val label = I18n.text("Play all")
             val pb = LayoutBounds(x, y + (if (headerH > 100f) 64f else 52f) - 6f, ui.width(label, 12f, Theme.FONT_SEMIBOLD) + 44f, 30f)
             ctx.drawShape(pb, ShapeStyle(if (ui.hover(pb)) RED.copy(a = 0.85f) else RED, 15f))
-            ui.icon("▶", pb.x + 17f, pb.y + 15f, 11f, Theme.TEXT_PRIMARY)
-            ui.text(label, pb.x + 30f, pb.y + 9f, 12f, Theme.TEXT_PRIMARY, Theme.FONT_SEMIBOLD)
+            ui.icon("▶", pb.x + 17f, pb.y + 15f, 11f, Color.WHITE)
+            ui.text(label, pb.x + 30f, pb.y + 9f, 12f, Color.WHITE, Theme.FONT_SEMIBOLD)
             ui.hits += pb to { MusicPlayer.playWholeQueue(if (MusicPlayer.shuffle && radio() == null) tracks.shuffled() else tracks, radio()) }
             if (headerH < 100f) headerH = 92f
         }
@@ -363,9 +364,9 @@ internal class TracksPage(private val screen: MusicScreen) {
         ctx.drawShape(LayoutBounds(px, seg.y, half.width + stretch, seg.height), ShapeStyle(RED, 13f))
         val on = pill.coerceIn(0f, 1f)
         ui.text(I18n.text("List"), half.x + (half.width - ui.width(I18n.text("List"), 12f, Theme.FONT_MEDIUM)) / 2f, half.y + 8f, 12f,
-            mixColor(Theme.TEXT_SECONDARY, Theme.TEXT_PRIMARY, 1f - on), Theme.FONT_MEDIUM)
+            mixColor(Theme.TEXT_SECONDARY, Color.WHITE, 1f - on), Theme.FONT_MEDIUM)
         ui.text(I18n.text("Covers"), other.x + (other.width - ui.width(I18n.text("Covers"), 12f, Theme.FONT_MEDIUM)) / 2f, other.y + 8f, 12f,
-            mixColor(Theme.TEXT_SECONDARY, Theme.TEXT_PRIMARY, on), Theme.FONT_MEDIUM)
+            mixColor(Theme.TEXT_SECONDARY, Color.WHITE, on), Theme.FONT_MEDIUM)
         ui.hits += half to { if (ScreenState.coverView) screen.toggleCoverView() }
         ui.hits += other to { if (!ScreenState.coverView) screen.toggleCoverView() }
 
@@ -414,7 +415,7 @@ internal class TracksPage(private val screen: MusicScreen) {
         ui.text(shownText, filterRect.x + 26f, filterRect.y + 8f, 11f, if (placeholder) Theme.TEXT_TERTIARY else Theme.TEXT_PRIMARY)
         ui.hits += filterRect to {
             filterFocused = true
-            screen.sidebar.searchFocused = false
+            screen.top.searchFocused = false
         }
         if (filterText.isNotEmpty()) {
             val xb = LayoutBounds(filterRect.right - 22f, filterRect.y + 4f, 18f, 18f)
@@ -455,7 +456,7 @@ internal class TracksPage(private val screen: MusicScreen) {
             val label = "${scroll + 1} / $total"
             val lw = ui.width(label, 11f, Theme.FONT_SEMIBOLD) + 18f
             val lb = LayoutBounds(track.x - lw - 10f, th.y + th.height / 2f - 12f, lw, 24f)
-            ui.ctx.drawShape(lb, ShapeStyle(Theme.SELECTION, 8f))
+            Theme.drawPanel(ui.ctx, lb, 10f)
             ui.text(label, lb.x + 9f, lb.y + 7f, 11f, Theme.TEXT_PRIMARY, Theme.FONT_SEMIBOLD)
         }
     }
@@ -471,7 +472,7 @@ internal class TracksPage(private val screen: MusicScreen) {
 
     /** 按在滚动条上：按在滑块上就拖，按在空白处就把滑块中心跳过去再拖。返回 true 表示按到了 */
     fun scrollbarDown(mx: Int, my: Int): Boolean {
-        if (ScreenState.coverView || sbTotal <= listRows || sbTrack.height <= 0f || !sbTrack.expand(8f, 0f).contains(mx, my)) return false
+        if ((tracksPage && ScreenState.coverView) || sbTotal <= listRows || sbTrack.height <= 0f || !sbTrack.expand(8f, 0f).contains(mx, my)) return false
         val th = thumbOf(sbTrack, sbTotal, listRows)
         sbGrab = if (my >= th.y && my <= th.bottom) my - th.y else th.height / 2f
         sbDragging = true
@@ -492,6 +493,11 @@ internal class TracksPage(private val screen: MusicScreen) {
         ui.text("#", list.x + 12f, list.y, 10f, Theme.TEXT_TERTIARY, Theme.FONT_SEMIBOLD)
         ui.text(I18n.text("TITLE"), list.x + 84f, list.y, 10f, Theme.TEXT_TERTIARY, Theme.FONT_SEMIBOLD)
         val sbW = 16f   // 右边留给滚动条
+        // 够宽时多一列专辑名（点了打开专辑）；看的本来就是一张专辑时不用
+        val onAlbum = ScreenState.page == Page.PLAYLIST && ScreenState.opened?.album == true
+        val albumCol = !onAlbum && list.width - sbW >= 560f
+        val albumX = list.x + ((list.width - sbW) * 0.6f).roundToInt()
+        if (albumCol) ui.text(I18n.text("ALBUM"), albumX, list.y, 10f, Theme.TEXT_TERTIARY, Theme.FONT_SEMIBOLD)
         ui.text(I18n.text("TIME"), list.right - sbW - 12f - ui.width(I18n.text("TIME"), 10f, Theme.FONT_SEMIBOLD), list.y, 10f, Theme.TEXT_TERTIARY, Theme.FONT_SEMIBOLD)
         ctx.drawShape(LayoutBounds(list.x, list.y + 16f, list.width - sbW, 1f), ShapeStyle(Theme.SEPARATOR))
         val body = LayoutBounds(list.x, list.y + 22f, list.width - sbW, list.height - 22f)
@@ -509,7 +515,7 @@ internal class TracksPage(private val screen: MusicScreen) {
         val first = kotlin.math.floor(listPos).toInt()
         val frac = listPos - first
         val clipArea = LayoutBounds(body.x - 4f, body.y - 2f, body.width + 8f, body.height + 2f)
-        // 合集里的一行可能对应一个多分P视频：点击展开抽屉，其它情况保持直接播放
+        // B 站合集里的一行可能对应一个多分P视频：点击展开抽屉，其它情况保持直接播放
         val expandable = MusicSources.selected == MusicSource.BILIBILI && ScreenState.page == Page.PLAYLIST
         ui.beginClip(clipArea)
         val curRow = if (playing == null) -1 else tracks.indexOfFirst { it.second.key == playing.key }
@@ -526,7 +532,7 @@ internal class TracksPage(private val screen: MusicScreen) {
             val y = body.y + (at - listPos) * rowH
             if (y > body.y - rowH && y < body.bottom) {
                 val sel = LayoutBounds(body.x, y, body.width, rowH - 4f).scaled(1f + selPress.tick(0f) * 0.02f)
-                ui.card(sel, Theme.SELECTION, 10f)
+                Theme.drawSelection(ctx, sel, 12f)
             }
         }
         for (r in 0..drawnRows) {
@@ -550,7 +556,15 @@ internal class TracksPage(private val screen: MusicScreen) {
                 ui.drawCover(thumb, CoverCache.trackRounded(t, 0.15f), 6f)
                 val tx = thumb.right + 12f
                 val durW = 44f
-                val avail = row.right - durW - 12f - tx
+                val avail = (if (albumCol) albumX - 16f else row.right - durW - 12f) - tx
+                val linkable = !onAlbum && hasAlbum(t)
+                if (albumCol && t.albumName.isNotEmpty()) {
+                    val shown = ui.trim(t.albumName, row.right - 12f - durW - albumX, 12f)
+                    val ab = LayoutBounds(albumX, row.y + 12f, ui.width(shown, 12f), 18f)
+                    val hov = linkable && ui.hover(ab) && clipArea.contains(ui.mx, ui.my)
+                    ui.text(shown, albumX, row.y + 14f, 12f, if (hov) Theme.TEXT_PRIMARY else Theme.TEXT_SECONDARY)
+                    if (linkable) ui.hits += ab.intersect(clipArea) to { screen.openAlbum(t) }
+                }
                 ui.text(ui.trim(t.name, avail, 13f), tx, row.y + 7f, 13f, if (isCur) RED else Theme.TEXT_PRIMARY)
                 if (t.source == MusicSource.LOCAL) {
                     val sub = t.artists.joinToString(" / ") + " · " + I18n.text("Local file")
@@ -560,18 +574,25 @@ internal class TracksPage(private val screen: MusicScreen) {
                 }
                 val d = fmtTime(t.durationMs)
                 ui.text(d, row.right - 12f - ui.width(d, 11f), row.y + 15f, 11f, Theme.TEXT_TERTIARY)
-                if (expandable && t.source == MusicSource.BILIBILI && !t.nativeId.contains(':')) {
+                val hb = row.intersect(clipArea)
+                val play: () -> Unit = if (expandable && t.source == MusicSource.BILIBILI && !t.nativeId.contains(':')) {
                     val parts = BiliParts.peek(t.nativeId)
                     if (parts == null) BiliParts.request(t.nativeId)
                     if (parts != null && parts.isNotEmpty()) {
                         ui.text("▸", row.right - 66f, row.y + 14f, 12f, Theme.TEXT_SECONDARY)
                     }
-                    ui.hits += row.intersect(clipArea) to { screen.partsSheet.pick(all, i) }
+                    { screen.partsSheet.pick(all, i) }
                 } else {
-                    ui.hits += row.intersect(clipArea) to {
+                    {
                         selPress.v -= 6f
                         playFrom(all, i)
                     }
+                }
+                ui.hits += hb to play
+                // 右键：播放 / 下一首播放 / 加到播放列表 / 加到歌单 / 复制链接
+                ui.rightHits += hb to {
+                    screen.trackMenu.openFor(t, ui.mx.toFloat(), ui.my.toFloat(), play, ScreenState.page == Page.QUEUE,
+                        if (linkable) ({ screen.openAlbum(t) }) else null)
                 }
             }
         }
@@ -580,13 +601,17 @@ internal class TracksPage(private val screen: MusicScreen) {
         if (ScreenState.page == Page.SEARCH && (Library.searchHasMore || Library.searchMoreLoading)) {
             val label = if (Library.searchMoreLoading) I18n.text("Loading...") else I18n.text("More results")
             val w = ui.width(label, 11f, Theme.FONT_MEDIUM) + 54f
-            val mb = LayoutBounds(body.x + (body.width - w) / 2f, body.bottom - 32f, w, 26f)
+            val mb = LayoutBounds(body.x + (body.width - w) / 2f, body.bottom - ui.bottomInset - 32f, w, 26f)
             ui.card(mb, if (ui.hover(mb)) Theme.CARD_HOVER else Theme.CARD, 13f)
             ui.icon(if (Library.searchMoreLoading) "…" else "↓", mb.x + 16f, mb.y + 13f, 11f, RED)
             ui.text(label, mb.x + 28f, mb.y + 8f, 11f, Theme.TEXT_PRIMARY, Theme.FONT_MEDIUM)
             if (!Library.searchMoreLoading) ui.hits += mb to { Library.searchMore() }
         }
     }
+
+    /** 这首歌能不能点进它的专辑：当前音源的歌，而且带着专辑 ID（酷狗没有专辑时给 "0"） */
+    private fun hasAlbum(t: NeteaseTrack) =
+        t.source == MusicSources.selected && t.albumId.isNotEmpty() && t.albumId.trimStart('0').isNotEmpty()
 
     // ---------------------------------------------------------------- 封面墙（Coverflow）
 
@@ -634,7 +659,10 @@ internal class TracksPage(private val screen: MusicScreen) {
             val a = (1f - min(ad, 4f) * 0.2f).coerceAtLeast(0.15f) * edgeFade(item.b)
             if (a < 0.01f) continue
             ui.ctx.pushOpacity(a)
-            ui.drawCover(item.b, CoverCache.trackRounded(tracks[item.i], 0.08f), 12f)
+            // 中间几张很大，用高清版；两边远处的缩得很小，小图就够
+            val cover = if (ad < 2.5f) CoverCache.trackRoundedLarge(tracks[item.i], 0.08f)
+                else CoverCache.trackRounded(tracks[item.i], 0.08f)
+            ui.drawCover(item.b, cover, 12f)
             if (ad > 0.5f) ui.card(item.b, Color(0f, 0f, 0f, min(0.45f, ad * 0.18f)), 2f)
             ui.ctx.popOpacity()
         }

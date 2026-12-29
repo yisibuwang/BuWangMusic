@@ -10,8 +10,11 @@ import java.nio.file.Path
  */
 interface Platform {
 
-    /** 配置、登录凭证、缓存目录（.minecraft/config/dangomusic） */
+    /** 配置、缓存目录（.minecraft/config/dangomusic） */
     val configDir: Path
+
+    /** 登录凭证目录（用户目录里，见 [CredentialStore]）；null 表示和配置放在一起 */
+    val credentialDir: Path? get() = me.sorihiko.dango.CredentialStore.userDir()
 
     /** 当前登录的玩家名 */
     val playerName: String
@@ -82,9 +85,6 @@ interface Platform {
 
     // ---------------------------------------------------------------- 界面
 
-    /** 仅在本地聊天栏显示提示；世界未就绪时返回 false，不能向服务器发送聊天消息。 */
-    fun showChatMessage(message: String, copyText: String = "", copyHint: String = ""): Boolean = false
-
     /** 打开内置播放器 */
     fun openMusicScreen()
 
@@ -98,6 +98,20 @@ interface Platform {
 
     /** [openAudioOutput] 能不能用（设置里要不要显示"音频输出"） */
     val hasGameAudio: Boolean get() = false
+
+    /**
+     * 原版背景音乐让路：[hold] 为 true 时停掉正在放的原版音乐，并且不让它开始新的一首；
+     * 变回 false 后原版照常接着放。每个游戏 tick 调用一次，在游戏线程上
+     */
+    fun holdVanillaMusic(hold: Boolean) {}
+}
+
+/**
+ * [Platform.holdVanillaMusic] 的状态，给各版本的 mixin / 事件读（它们在 Java 里，直接读这个字段）
+ */
+object VanillaMusicHold {
+    /** 现在要不要拦住原版背景音乐 */
+    @JvmField @Volatile var active = false
 }
 
 /**

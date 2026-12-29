@@ -14,8 +14,8 @@ import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 
-/** 高亮色（默认网易云红，跟随封面时换成封面主色） */
-internal val RED: Color get() = Theme.HIGHLIGHT
+/** 播放器界面的强调色：跟着当前歌曲的封面变（见 [Accent]）；名字是以前固定用网易云红时留下的 */
+internal val RED: Color get() = Accent.color
 
 /** 一块可点击区域和点下去要做的事 */
 internal typealias Hit = Pair<LayoutBounds, () -> Unit>
@@ -49,6 +49,11 @@ internal class Ui {
 
     /** 这一帧登记的点击区域，按登记顺序优先 */
     val hits = mutableListOf<Hit>()
+    /**
+     * 右键能弹菜单的区域（歌曲列表的行）：和 [hits] 里的某一项是同一个 LayoutBounds 对象。
+     * 右键时先按 [hits] 找到最上面的区域，是这里登记过的才弹菜单，所以被胶囊、面板盖住的行不会弹
+     */
+    val rightHits = mutableListOf<Hit>()
 
     /** 中英混排：英文用菜单字体，中日韩 / 符号用系统字体（玻璃层画完后统一画） */
     val mt = MixedText()
@@ -92,6 +97,24 @@ internal class Ui {
         ctx.noScissor()
     }
 
+    /** 这一帧的整体透明度（打开 / 关闭播放器的淡入淡出），[flushTextNow] 重新压回去时用 */
+    var alpha = 1f
+
+    /**
+     * 中日韩文字平时记下来、一层画完才统一画，所以总在这一层所有形状的上面。
+     * 要让后面画的形状盖住前面的字（主页背景的字垫在播放台下面），先调这个把记下的字画掉。
+     * 只能在最外层调用：变换栈上只有整体缩放和整体透明度（[alpha]）
+     */
+    fun flushTextNow() {
+        ctx.popOpacity()
+        ctx.popTransform()
+        ctx.noScissor()
+        mt.flush(scale)
+        ctx.pushScale(scale, scale, 1f)
+        ctx.pushOpacity(alpha)
+        mt.clip?.let { scissor(it) }
+    }
+
     // ---------------------------------------------------------------- 图形 / 控件
 
     /**
@@ -102,7 +125,64 @@ internal class Ui {
     /** 内容区底部被播放栏盖住的高度：能滚动的页面多留这么多，最后一项才能滚到播放栏上面 */
     var bottomInset = 0f
 
-    fun hover(b: LayoutBounds) = b.contains(mx, my) && occluder?.contains(mx, my) != true
+    /** 播放栏上弹出的小面板（变速变调 / 均衡器 / 加到歌单 / 音质）：画它下面的东西时，鼠标在这里也不算悬停 */
+    var popup: LayoutBounds? = null
+
+    /** 顶栏弹出的浮层（音源菜单、歌单下拉）：同样挡住下面内容的悬停 */
+    val blockers = ArrayList<LayoutBounds>()
+
+    fun hover(b: LayoutBounds) = b.contains(mx, my) && occluder?.contains(mx, my) != true && popup?.contains(mx, my) != true &&
+        blockers.none { it.contains(mx, my) }
+
+    /** 对齐到屏幕像素：逻辑坐标 × 缩放取整再换回来 */
+    fun snap(v: Float): Float {
+        val sc = scale.takeIf { it > 0f } ?: 1f
+        return Math.round(v * sc) / sc
+    }
+
+    /** 把一段逻辑长度取整成整数个屏幕像素（至少 [minPx] 个） */
+    fun snapLength(v: Float, minPx: Float = 1f): Float {
+        val sc = scale.takeIf { it > 0f } ?: 1f
+        return max(minPx, Math.round(v * sc).toFloat()) / sc
+    }
+
+    /**
+     * 水平或竖直的细线（图标用），两头圆头：粗细取整到整像素，线的中心对齐像素。
+     * 界面缩放不是整数时，几条平行细线才会一样粗、一样实（不然有的被抗锯齿摊开、看着又虚又细）
+     */
+    fun crispLine(x1: Float, y1: Float, x2: Float, y2: Float, thick: Float, color: Color) {
+        val sc = scale.takeIf { it > 0f } ?: 1f
+        val px = max(1f, Math.round(thick * sc).toFloat())
+        val t = px / sc
+        if (abs(y1 - y2) <= abs(x1 - x2)) {
+            val y = (Math.round(y1 * sc - px / 2f) + px / 2f) / sc
+            val l = min(x1, x2); val r = max(x1, x2)
+            card(LayoutBounds(l - t / 2f, y - t / 2f, r - l + t, t), color, t / 2f)
+        } else {
+            val x = (Math.round(x1 * sc - px / 2f) + px / 2f) / sc
+            val top = min(y1, y2); val bottom = max(y1, y2)
+            card(LayoutBounds(x - t / 2f, top - t / 2f, t, bottom - top + t), color, t / 2f)
+        }
+    }
+
+    /**
+     * 画一条从 (x1, y1) 到 (x2, y2)、粗 [thick] 的线（图标用）：两头各多出半个线宽做成胶囊，
+     * 相邻线段在接缝处自然重叠成圆角；水平 / 竖直的线对齐到屏幕像素
+     */
+    fun line(x1: Float, y1: Float, x2: Float, y2: Float, thick: Float, color: Color) {
+        if (abs(y1 - y2) < 0.01f || abs(x1 - x2) < 0.01f) {
+            crispLine(x1, y1, x2, y2, thick, color)
+            return
+        }
+        val len = Math.hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()).toFloat()
+        val ang = Math.toDegrees(Math.atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())).toFloat()
+        ctx.pushTranslate((x1 + x2) / 2f, (y1 + y2) / 2f, 0f)
+        ctx.pushRotate(ang, 0f, 0f, 1f)
+        val full = len + thick
+        card(LayoutBounds(-full / 2f, -thick / 2f, full, thick), color, thick / 2f)
+        ctx.popTransform()
+        ctx.popTransform()
+    }
 
     fun card(b: LayoutBounds, color: Color, radius: Float = 10f) =
         ctx.drawShape(b, ShapeStyle(color, radius))
@@ -114,13 +194,15 @@ internal class Ui {
     /** 胶囊按钮：可选左侧图标 */
     fun pill(b: LayoutBounds, fill: Color, label: String, glyph: String? = null, action: () -> Unit) {
         ctx.drawShape(b, ShapeStyle(if (hover(b)) fill.copy(a = fill.a * 0.85f) else fill, b.height / 2f))
+        val onAccent = fill.a >= 0.7f && (0.2126f * fill.r + 0.7152f * fill.g + 0.0722f * fill.b) < 0.65f
+        val ink = if (onAccent) Color.WHITE else Theme.TEXT_PRIMARY
         val tw = width(label, 12f, Theme.FONT_SEMIBOLD) + (if (glyph != null) 18f else 0f)
         var tx = b.x + (b.width - tw) / 2f
         if (glyph != null) {
-            icon(glyph, tx + 6f, b.y + b.height / 2f, 12f, Theme.TEXT_PRIMARY)
+            icon(glyph, tx + 6f, b.y + b.height / 2f, 12f, ink)
             tx += 18f
         }
-        text(label, tx, b.y + b.height / 2f - 12f * 0.39f - 0.5f, 12f, Theme.TEXT_PRIMARY, Theme.FONT_SEMIBOLD)
+        text(label, tx, b.y + b.height / 2f - 12f * 0.39f - 0.5f, 12f, ink, Theme.FONT_SEMIBOLD)
         hits += b to action
     }
 
@@ -147,26 +229,26 @@ internal class Ui {
     private val switchAnim = HashMap<Any, Spring>()
 
     /**
-     * iOS 风格开关。给了 [key]（比如这个开关对应的设置值）就带动画：圆钮用弹簧滑过去，稍微冲过一点再回来，
+     * iOS 风格开关，动画按 [key]（比如这个开关对应的设置值）记：圆钮用弹簧滑过去，稍微冲过一点再回来，
      * 滑动时沿运动方向拉长一点（液体感），底色在灰和红之间渐变。
      */
-    fun toggleSwitch(b: LayoutBounds, on: Boolean, clip: LayoutBounds, key: Any? = null, action: () -> Unit) {
+    fun toggleSwitch(b: LayoutBounds, on: Boolean, clip: LayoutBounds, key: Any, action: () -> Unit) {
         val target = if (on) 1f else 0f
-        val anim = key?.let { switchAnim.getOrPut(it) { Spring(380f, 24f, target) } }
-        val p = anim?.tick(target) ?: target
+        val anim = switchAnim.getOrPut(key) { Spring(380f, 24f, target) }
+        val p = anim.tick(target)
         val pc = p.coerceIn(0f, 1f)
         val off = Theme.overlay(if (hover(b)) 0.24f else 0.16f)
         val fill = Color(off.r + (RED.r - off.r) * pc, off.g + (RED.g - off.g) * pc, off.b + (RED.b - off.b) * pc, off.a + (RED.a - off.a) * pc)
         ctx.drawShape(b, ShapeStyle(fill, b.height / 2f))
         val k = b.height - 4f
-        val stretch = min(6f, abs(anim?.v ?: 0f) * 0.9f)
+        val stretch = min(6f, abs(anim.v) * 0.9f)
         val travel = b.width - 4f - k
-        val kx = b.x + 2f + travel * p.coerceIn(-0.08f, 1.08f) - (if ((anim?.v ?: 0f) > 0f) stretch else 0f)
+        val kx = b.x + 2f + travel * p.coerceIn(-0.08f, 1.08f) - (if (anim.v > 0f) stretch else 0f)
         ctx.drawShape(LayoutBounds(kx, b.y + 2f, k + stretch, k), ShapeStyle(Color(1f, 1f, 1f, 1f), k / 2f))
         hits += b.expand(4f, 4f).intersect(clip) to action
     }
 
-    // ---------------------------------------------------------------- 动画（照主菜单）
+    // ---------------------------------------------------------------- 动画
     //   右侧内容：标题从右边 12px 滑入淡入（320ms），条目从下面 18px 升起淡入（380ms，每个晚 35ms）
 
     fun easeOut(t: Float): Float {
